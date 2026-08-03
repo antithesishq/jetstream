@@ -74,6 +74,12 @@ services:
       JETSTREAM_PLC_URL: http://jetstream-simulator:7777
       JETSTREAM_DATA_DIR: /data
       JETSTREAM_DEBUG_ADDR: ":6060"
+      # Profile B (floor-active): a 45s lookback with ~20s compaction
+      # makes the below-floor cursor cases reachable — the floor advances
+      # every time compaction's force-rotate seals a segment. Do not go
+      # below ~30s or honest reconnects trip the slow-handoff detector.
+      # Profile A (shipped default) = drop this var (36h flag default).
+      JETSTREAM_CURSOR_LOOKBACK: 45s
       JETSTREAM_COMPACTION_INTERVAL: 20s
       JETSTREAM_COMPACTION_TOMBSTONE_CAP: "1"
       JETSTREAM_SUBSCRIBE_READ_LOG_RETENTION_BYTES: "16777216"

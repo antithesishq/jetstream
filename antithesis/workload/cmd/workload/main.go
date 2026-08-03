@@ -20,6 +20,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -39,6 +41,8 @@ func main() {
 		runSubscribe()
 	case "parallel_driver_backfill":
 		runBackfill()
+	case "parallel_driver_egress":
+		runEgress()
 	default:
 		fmt.Fprintf(os.Stderr, "workload: unknown command %q; invoke via a test-command symlink\n", cmd)
 	}
@@ -66,6 +70,7 @@ func pick[T any](items []T) T { return random.RandomChoice(items) }
 // wireEvent is the subset of the v1/v2 JSON frame the driver reads.
 type wireEvent struct {
 	Cursor uint64 `json:"cursor"`
+	TimeUS int64  `json:"time_us"`
 	Kind   string `json:"kind"`
 }
 
@@ -143,6 +148,55 @@ func fetchDictionary(ctx context.Context, base string) ([]byte, uint32) {
 	return blob, id
 }
 
+// probeTimeUSAt replays from seq k and returns the first event's
+// time_us, so the mid-timestamp cursor case can target a value inside
+// the sealed archive. Returns 0 on any failure (transient).
+func probeTimeUSAt(ctx context.Context, base string, k uint64) int64 {
+	res := dial(ctx, fmt.Sprintf("%s/subscribe-v2?cursor=%d", base, k))
+	if res.err != nil || res.conn == nil {
+		return 0
+	}
+	defer res.conn.Close(websocket.StatusNormalClosure, "probe done")
+	res.conn.SetReadLimit(1 << 24)
+	_, data, err := res.conn.Read(ctx)
+	if err != nil {
+		return 0
+	}
+	var ev wireEvent
+	if json.Unmarshal(data, &ev) != nil {
+		return 0
+	}
+	return ev.TimeUS
+}
+
+// floorRE extracts the floor seq from a v2 cursor-too-old rejection
+// body ("... below lookback floor 205819; ...").
+var floorRE = regexp.MustCompile(`floor (\d+)`)
+
+// probeFloor learns the current lookback floor by connecting to
+// /subscribe-v2 with cursor=1 and parsing the too-old rejection body.
+// Returns 0 when the connect is not refused (floor still at 1, e.g.
+// Profile A) or on any transient failure.
+func probeFloor(ctx context.Context, base string) uint64 {
+	res := dial(ctx, base+"/subscribe-v2?cursor=1")
+	if res.conn != nil {
+		_ = res.conn.Close(websocket.StatusNormalClosure, "probe done")
+		return 0
+	}
+	if res.status != http.StatusBadRequest || !strings.Contains(res.body, "cursor too old") {
+		return 0
+	}
+	m := floorRE.FindStringSubmatch(res.body)
+	if m == nil {
+		return 0
+	}
+	n, err := strconv.ParseUint(m[1], 10, 64)
+	if err != nil {
+		return 0
+	}
+	return n
+}
+
 // cursorCase is one row of the boundary-case menu from the
 // cursor-policy-v1-clamps-v2-rejects property catalog entry.
 type cursorCase struct {
@@ -153,6 +207,12 @@ type cursorCase struct {
 	malformed bool // must 400 on both endpoints
 	timestamp bool // >= 1e15: must never be refused as too old
 	inWindow  bool // F <= K < N: first delivered seq must be >= seqVal
+	// deriveMidTS replaces param with the time_us of a mid-archive event,
+	// discovered via an extra replay connect. Unlike the static timestamp
+	// menu values (all older or newer than every sealed segment), a
+	// mid-archive time_us lands inside a sealed segment's witnessed_at
+	// range and forces translateTimeUSToSeq to open the segment file.
+	deriveMidTS bool
 }
 
 func buildCursorMenu(tip uint64, nowUS int64) []cursorCase {
@@ -170,6 +230,7 @@ func buildCursorMenu(tip uint64, nowUS int64) []cursorCase {
 		{name: "threshold-minus-1", param: "999999999999999"}, // 1e15-1: still a seq
 		{name: "threshold", param: "1000000000000000"},        // 1e15: a 1970 timestamp
 		{name: "old-timestamp", param: "1100000000000000", timestamp: true},
+		{name: "mid-timestamp", timestamp: true, deriveMidTS: true},
 		{name: "now-timestamp", param: fmt.Sprintf("%d", nowUS), timestamp: true},
 		{name: "future-timestamp", param: fmt.Sprintf("%d", nowUS+3_600_000_000), timestamp: true},
 		{name: "negative", param: "-1", malformed: true},
@@ -221,6 +282,25 @@ func runSubscribe() {
 	}
 
 	c := pick(buildCursorMenu(tip, time.Now().UnixMicro()))
+	if c.deriveMidTS {
+		// Pick a seq inside the servable sealed window. Under a
+		// floor-active profile tip/2 is below the floor and v2 refuses
+		// it, so learn the floor from a v2 rejection body first and
+		// probe just above it; when the floor never advances (Profile
+		// A) the rejection never comes and tip/2 is servable.
+		k := tip / 2
+		if floor := probeFloor(ctx, base); floor > 0 && floor+10 < tip {
+			k = floor + 10
+		}
+		ts := probeTimeUSAt(ctx, base, k)
+		if ts < 1_000_000_000_000_000 {
+			// Below the seq/timestamp namespace split: not usable as a
+			// timestamp cursor (or the probe failed). Transient.
+			logf("subscribe: mid-timestamp probe failed (transient); exiting")
+			return
+		}
+		c.param = fmt.Sprintf("%d", ts)
+	}
 	url := wsBase + endpoint
 	sep := "?"
 	if c.param != "" {
@@ -306,8 +386,8 @@ func runSubscribe() {
 		payload := data
 		if typ == websocket.MessageBinary {
 			if decoder == nil {
-				assert.Always(false,
-					"a v2 subscriber never receives binary frames it did not negotiate", details)
+				assert.Unreachable(
+					"a v2 subscriber received a binary frame it did not negotiate", details)
 				break
 			}
 			decoded, derr := decoder.DecodeAll(data, nil)
@@ -360,6 +440,20 @@ func runBackfill() {
 	// Menu axis: batch size boundaries around the server read batch
 	// (1024) plus the minimum.
 	opts = append(opts, jetstream.WithBatchSize(pick([]int{1, 16, 1023, 1024, 1025})))
+	// A collection filter makes planBackfill return block ranges instead
+	// of whole segments, which is the only path that drives getBlock.
+	// The collections are the ones the simulator generates.
+	filtered := false
+	switch pick([]string{"none", "none", "one", "two"}) {
+	case "one":
+		filtered = true
+		opts = append(opts, jetstream.WithCollections([]string{
+			pick([]string{"app.bsky.feed.post", "app.bsky.feed.like", "app.bsky.graph.follow"}),
+		}))
+	case "two":
+		filtered = true
+		opts = append(opts, jetstream.WithCollections([]string{"app.bsky.feed.post", "app.bsky.feed.like"}))
+	}
 	if pick([]bool{true, false}) {
 		opts = append(opts, jetstream.WithZstdCompression())
 	}
@@ -396,6 +490,9 @@ func runBackfill() {
 	if events > 0 {
 		assert.Reachable("backfill client received archive events", nil)
 	}
+	if events > 0 && filtered {
+		assert.Reachable("a filtered backfill delivered events", nil)
+	}
 	if stats.Pages > 0 && stats.ResidualGap == 0 && stats.PlannedThrough == stats.SealedTip {
 		assert.Reachable("backfill client completed an archive sweep", nil)
 	}
@@ -403,4 +500,65 @@ func runBackfill() {
 		assert.Reachable("backfill client ran a too-old re-backfill cycle", nil)
 	}
 	logf("backfill: done batches=%d events=%d stats=%+v", batches, events, stats)
+}
+
+// ── egress driver ─────────────────────────────────────────────────────
+
+// runEgress exercises the raw archive-download surface the thick client
+// does not reach: listSegments and a whole-file (rangeless) getSegment.
+// The thick client's striped downloads are always ranged, so without
+// this command the getSegment whole-file path stays unreached.
+func runEgress() {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	base := serverBase()
+
+	resp, err := http.Get(base + "/xrpc/network.bsky.jetstream.listSegments")
+	if err != nil {
+		logf("egress: listSegments failed (transient): %v", err)
+		return
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<22))
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		logf("egress: listSegments status=%d (transient)", resp.StatusCode)
+		return
+	}
+	var listing struct {
+		Segments []struct {
+			Name string `json:"name"`
+		} `json:"segments"`
+	}
+	if uerr := json.Unmarshal(body, &listing); uerr != nil || len(listing.Segments) == 0 {
+		logf("egress: no sealed segments listed yet")
+		return
+	}
+	assert.Reachable("egress driver listed sealed segments", nil)
+
+	name := pick(listing.Segments).Name
+	ranged := pick([]bool{false, false, true})
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
+		base+"/xrpc/network.bsky.jetstream.getSegment?name="+name, nil)
+	if err != nil {
+		return
+	}
+	if ranged {
+		// Menu axis: range boundaries — first byte, first KiB, a tail
+		// from a mid offset.
+		req.Header.Set("Range", pick([]string{"bytes=0-0", "bytes=0-1023", "bytes=4096-"}))
+	}
+	dresp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		logf("egress: getSegment failed (transient): %v", err)
+		return
+	}
+	n, _ := io.Copy(io.Discard, dresp.Body)
+	_ = dresp.Body.Close()
+	logf("egress: getSegment name=%s ranged=%v status=%d bytes=%d", name, ranged, dresp.StatusCode, n)
+	if dresp.StatusCode == http.StatusOK && !ranged {
+		assert.Reachable("egress driver downloaded a whole segment", nil)
+	}
+	if dresp.StatusCode == http.StatusPartialContent {
+		assert.Reachable("egress driver downloaded a segment byte range", nil)
+	}
 }

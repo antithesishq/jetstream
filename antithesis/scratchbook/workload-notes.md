@@ -67,6 +67,36 @@ Run-loop plan:
 3. Later: stalled-reader mode in the subscribe driver (slow-shed),
    dictionary rotation (Q19), `anytime_kill` DIY node fault.
 
+## Run 1 results (b59dcf07da81dbe93ba59404b4fbf37e-58-10, Profile A, commit 962199d)
+
+All built-ins pass, zero counterexamples. Workload contracts evaluated
+115–375 times each. Probe readout vs the hypothesis table:
+
+- **Reached as predicted:** phases (69/70), rotation (64), compaction
+  pass/rewrite (70/60), cold reads (37), zstd negotiated (52) + rejected
+  (31), future-seq live-tip (33), planBackfill (50), archive sweep
+  completed (158), repo download failures (23).
+- **Unreached as predicted:** v1/v2 below-floor probes (Profile A),
+  slow-shed (no stalled reader yet), `NextSeq==0` stayed unreached (good —
+  it is an `Unreachable`).
+- **Surprises → workload fixes (applied for run 2):**
+  1. `translate-opened-segment` unreached — every static timestamp menu
+     value lands outside the sealed witnessed range. Added the
+     `mid-timestamp` case: derive a time_us from a replayed mid-archive
+     event (via the floor learned from a v2 rejection body when active).
+  2. `getSegment whole` unreached while `ranged` hit 50 — the thick
+     client's striped downloads are always ranged (hypothesis was
+     backwards). Added `parallel_driver_egress`: listSegments + rangeless
+     getSegment (+ range menu).
+  3. `getBlock` unreached — unfiltered backfills plan whole segments
+     only. Added collection-filter draws to the backfill driver.
+  4. Live firehose reconnect: 0 across ~70 timelines — platform faults
+     never broke the sim↔jetstream websocket. Watch list; the DIY
+     `anytime_kill` command is the likely fix.
+- Also converted the never-negotiated-binary-frame check from
+  `Always(false, ...)` (reads as failing when never evaluated) to
+  `Unreachable`.
+
 ## Deferred
 
 - Merged sim+oracle privileged workload (ground-truth fidelity properties).
