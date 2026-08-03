@@ -140,6 +140,28 @@ shed detector is shadowed by `frameWriteTimeout`; if the detector is
 meant to catch them, it needs to observe blocked-write time, not only
 scan rate.
 
+## Run 3 results (cd2e5575290e8167642b55eb7f668af2-58-10, Profile A + slow-window 15s + read-batch 16, commit d1c2d8f)
+
+Zero counterexamples; built-ins green. Every hypothesis confirmed:
+
+- **getBlock: 32 ✓** — the DID-filter fix works.
+- **Slow-shed: 0** — consistent with the frame-write-timeout shadowing
+  analysis; no throttle fault landed in the narrow draining regime.
+- Below-floor probes, timestamp floor clamp, floor-carry, re-backfill
+  cycles: all reverted to unreached under Profile A, exactly the
+  documented per-profile split (all were reached in run 2).
+- Live-reconnect: 0 this run (38 in run 2) — reachable but
+  fault-timing-dependent.
+
+## Coverage verdict after three runs
+
+Every probe except `an adversarially slow subscriber was shed` has been
+reached in at least one run, both `Unreachable`s stayed unreached, and
+the two per-profile probe sets flip exactly as the catalog's
+reachability analysis predicts. The workload machinery is validated;
+the shed probe has a documented structural explanation. Run profiles
+should keep alternating A/B until the `anytime_` fault commands land.
+
 ## Deferred
 
 - Merged sim+oracle privileged workload (ground-truth fidelity properties).
