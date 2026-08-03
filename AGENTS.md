@@ -122,6 +122,7 @@ Use the package-level metrics/tracer rather than rolling your own. `obs.Tracer("
     - `go.opentelemetry.io/otel` and related
     - `github.com/puzpuzpuz/xsync`
     - anything under `golang.org/x`
+    - `github.com/antithesishq/antithesis-sdk-go` — deterministic-simulation testing only. Production code must call it through `internal/dst` behind the `antithesis` build tag; the default build must link zero SDK packages (check with `go list -deps ./cmd/jetstream`).
 - **Follow existing conventions.** Don't introduce new patterns when the codebase already has one for code style, error handling, or logging.
 - **Comments explain why, not what.** Exported symbols and packages get a high-level docstring; otherwise comment only when the reasoning isn't obvious from the code.
 - **Never crash, and never corrupt data.** The process is a mission-critical, long-lived server daemon. Add observability in the case of incorrect/adversarial user input, but don't crash.
