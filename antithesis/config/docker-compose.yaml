@@ -1,0 +1,102 @@
+# Antithesis harness for jetstream. Three containers, one replica each
+# (see antithesis/scratchbook/deployment-topology.md):
+#
+#   jetstream-simulator — upstream fake atproto network (PLC + PDS + relay)
+#   jetstream-server    — the SUT
+#   jetstream-workload  — thin client; emits setup_complete, hosts test templates
+#
+# Config choices follow the scratchbook day-1 blockers: the debug listener
+# is on (half the catalog reads /metrics), compaction is forced via
+# tombstone cap 1 (defaults never compact inside a run), and the committed
+# .env is deliberately NOT reused (it sets JETSTREAM_SKIP_MERGE_DISCOVERY,
+# which disables the #262 crash-recovery path). Cursor lookback stays at
+# the shipped 36h default (profile A).
+#
+# No `restart:` anywhere — a compose-level restart would nullify Antithesis
+# node-kill faults. No shared volumes — they couple fault domains.
+
+name: jetstream
+
+services:
+  simulator:
+    container_name: jetstream-simulator
+    hostname: jetstream-simulator
+    platform: linux/amd64
+    init: true
+    build:
+      context: ../..
+      dockerfile: antithesis/Dockerfile
+      target: runtime
+    image: jetstream-antithesis:latest
+    command: ["simulator", "serve"]
+    environment:
+      NO_COLOR: "1"
+      JETSTREAM_SIM_DATA_DIR: /data/simulator
+      # Must be explicit: if empty it derives http://localhost:7777, which
+      # lands in DID docs as the PDS endpoint and makes every getRepo from
+      # the jetstream container dial itself (the --public-url footgun).
+      JETSTREAM_SIM_PUBLIC_URL: http://jetstream-simulator:7777
+      # Sizing per scratchbook: few accounts (per-block DID blooms dominate
+      # heap), >1024 records/account (multi-batch resync window), history
+      # ring large enough that ground truth stays servable.
+      JETSTREAM_SIM_ACCOUNTS: "200"
+      JETSTREAM_SIM_INITIAL_RECORDS: "1025"
+      JETSTREAM_SIM_COMMITS_PER_SEC: "50"
+      JETSTREAM_SIM_FIREHOSE_HISTORY: "200000"
+    healthcheck:
+      # The listener binds only after the world is seeded, so healthy
+      # means bootstrap finished.
+      test: ["CMD", "curl", "-fsS", "http://localhost:7777/xrpc/com.atproto.sync.listRepos?limit=1"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+      start_period: 300s
+
+  jetstream:
+    container_name: jetstream-server
+    hostname: jetstream-server
+    platform: linux/amd64
+    init: true
+    build:
+      context: ../..
+      dockerfile: antithesis/Dockerfile
+      target: runtime
+    image: jetstream-antithesis:latest
+    command: ["jetstream", "serve"]
+    depends_on:
+      simulator:
+        condition: service_healthy
+    environment:
+      # jetstream rejects unknown JETSTREAM_* env vars at startup, so this
+      # block must contain only vars `jetstream serve` actually knows.
+      NO_COLOR: "1"
+      JETSTREAM_RELAY_URL: http://jetstream-simulator:7777
+      JETSTREAM_PLC_URL: http://jetstream-simulator:7777
+      JETSTREAM_DATA_DIR: /data
+      JETSTREAM_DEBUG_ADDR: ":6060"
+      JETSTREAM_COMPACTION_INTERVAL: 20s
+      JETSTREAM_COMPACTION_TOMBSTONE_CAP: "1"
+      JETSTREAM_SUBSCRIBE_READ_LOG_RETENTION_BYTES: "16777216"
+      JETSTREAM_SUBSCRIBE_BLOCK_CACHE_BYTES: "16777216"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:6060/readyz"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+      start_period: 60s
+
+  workload:
+    container_name: jetstream-workload
+    hostname: jetstream-workload
+    platform: linux/amd64
+    init: true
+    build:
+      context: ../..
+      dockerfile: antithesis/Dockerfile
+      target: workload
+    image: jetstream-workload:latest
+    depends_on:
+      jetstream:
+        condition: service_healthy
+    environment:
+      NO_COLOR: "1"

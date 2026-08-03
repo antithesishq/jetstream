@@ -1,0 +1,83 @@
+# syntax=docker/dockerfile:1.7
+#
+# Antithesis-only images. The production Dockerfile stays untouched: it
+# ships a CGO_ENABLED=0 static binary on distroless, which cannot report
+# to Antithesis (the SDK requires cgo, and coverage instrumentation
+# injects a dynamic dependency on libvoidstar.so). This build flips that:
+# it runs the Antithesis Go instrumentor over the module, compiles the
+# instrumented tree with CGO_ENABLED=1 and `-tags antithesis` (which
+# activates internal/dst), and lands on a glibc base with a shell so
+# healthchecks and the multiverse debugger work.
+#
+# Stages:
+#   build    — instrument + compile jetstream and simulator
+#   runtime  — image shared by the jetstream and simulator services
+#   workload — thin client container; emits setup_complete and hosts
+#              /opt/antithesis/test/v1 for later test templates
+
+# ──────────────────────────────────────────────────────────────────────
+FROM golang:1.26.5-bookworm AS build
+
+WORKDIR /src
+
+COPY go.mod go.sum ./
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    go mod download
+
+COPY . .
+
+# Coverage instrumentation + assertion cataloging (default instrumentor
+# mode). GOFLAGS exposes the `antithesis` build tag so assertions inside
+# tag-gated files (internal/dst/dst_enabled.go) are cataloged; without it
+# the cataloger resolves the stub and writes no catalog.
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    mkdir -p /instrumented && \
+    GOFLAGS=-tags=antithesis go tool antithesis-go-instrumentor \
+      -skip_test_files=true /src /instrumented
+
+# Compile the instrumented tree, not /src. cgo must stay ON.
+WORKDIR /instrumented/customer
+ENV CGO_ENABLED=1
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    go build -tags antithesis -trimpath -buildvcs=false \
+      -o /out/jetstream ./cmd/jetstream && \
+    go build -tags antithesis -trimpath -buildvcs=false \
+      -o /out/simulator ./cmd/simulator
+
+# ──────────────────────────────────────────────────────────────────────
+FROM debian:stable-slim AS runtime
+
+ENV NO_COLOR=1
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates curl && \
+    rm -rf /var/lib/apt/lists/*
+
+COPY --from=build /out/jetstream /out/simulator /usr/local/bin/
+# Symbol table for coverage symbolization. The filename must stay exactly
+# as the instrumentor emitted it.
+COPY --from=build /instrumented/symbols/*.sym.tsv /symbols/
+
+RUN mkdir -p /data
+
+EXPOSE 8080 6060 7777
+
+# No ENTRYPOINT: docker-compose.yaml supplies the command per service
+# (`jetstream serve` or `simulator serve`).
+
+# ──────────────────────────────────────────────────────────────────────
+FROM debian:stable-slim AS workload
+
+ENV NO_COLOR=1
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates curl && \
+    rm -rf /var/lib/apt/lists/*
+
+COPY antithesis/setup-complete.sh /usr/local/bin/setup-complete.sh
+COPY antithesis/workload/entrypoint.sh /usr/local/bin/workload-entrypoint.sh
+RUN chmod +x /usr/local/bin/setup-complete.sh /usr/local/bin/workload-entrypoint.sh && \
+    mkdir -p /opt/antithesis/test/v1/main
+
+ENTRYPOINT ["/usr/local/bin/workload-entrypoint.sh"]

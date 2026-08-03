@@ -62,6 +62,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/bluesky-social/jetstream/internal/dst"
 	"github.com/bluesky-social/jetstream/internal/jetstreamd"
 	"github.com/bluesky-social/jetstream/internal/version"
 	"github.com/bluesky-social/jetstream/internal/xrpcapi"
@@ -490,6 +491,9 @@ func runServe(ctx context.Context, cmd *cli.Command) error {
 	if err != nil {
 		return err
 	}
+	// Bootstrap DST property: proves SDK wiring under Antithesis, compiles
+	// to a no-op in the default build (see internal/dst).
+	dst.ServeStarted()
 	runErr := rt.Run(runCtx)
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), cmd.Duration("shutdown-timeout"))
 	defer cancel()
