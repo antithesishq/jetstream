@@ -97,6 +97,49 @@ All built-ins pass, zero counterexamples. Workload contracts evaluated
   `Always(false, ...)` (reads as failing when never evaluated) to
   `Unreachable`.
 
+## Run 2 results (0977023eba52457968e735e91d9c613b-58-10, Profile B, commit c3977e1)
+
+Zero counterexamples; all built-ins green. Probe flips confirmed:
+v1 below-floor clamp (19), v2 below-floor reject (28; floor-carry
+contract passed 41×), translate-opened-segment (12), timestamp floor
+clamp (22), getSegment whole (38, egress driver), egress ranged (148).
+Bonuses: too-old re-backfill cycles fired 10× (Profile B squeezes slow
+handoffs naturally) and live-reconnect hit 38× — run 1's zero was
+rarity, not unreachability. Still unreached: getBlock (collection
+filters are too dense to force block-range plans) and slow-shed.
+
+## The slow-shed probe is shadowed by the frame-write timeout
+
+Investigated with a forced stalled reader (`WORKLOAD_FORCE_STALL=1`)
+plus metrics sampling and a pprof goroutine dump. Finding: on a clean
+network the shed detector's regime is practically unreachable from the
+wire.
+
+- A reader that stops (or nearly stops) draining fills its kernel
+  receive buffer; Linux SWS avoidance then withholds window updates
+  until a large fraction frees, so the next server write blocks well
+  past the 5s `frameWriteTimeout` and the handler exits — a write-
+  timeout drop, not a shed (`adversarial_drops_total` stays 0).
+- The client cannot tell: it keeps reading the ~1500 frames already in
+  socket buffers for minutes after the server closed.
+- A reader that drains fast enough to keep the window open scans ≥5
+  events/s (each websocket read pulls a ~4 KiB bufio fill ≈ 13 frames),
+  so it is never adversarially slow.
+
+Consequence: the detector's live regime is a CPU-starved-but-draining
+reader — reachable by Antithesis CPU-throttle/thread-pause faults on
+the workload container, not by wire-level stalling. The stall mode
+stays in the driver as a fault-amplified lottery ticket (one read per
+4s), with `JETSTREAM_SUBSCRIBE_SLOW_WINDOW=15s` and
+`JETSTREAM_SUBSCRIBE_READ_BATCH=16` in the compose so the detector
+samples often enough inside a run. Expect the shed probe to stay
+unreached in fault-free timelines.
+
+**Worth reporting upstream:** for wire-slow readers the adversarial
+shed detector is shadowed by `frameWriteTimeout`; if the detector is
+meant to catch them, it needs to observe blocked-write time, not only
+scan rate.
+
 ## Deferred
 
 - Merged sim+oracle privileged workload (ground-truth fidelity properties).

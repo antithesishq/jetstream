@@ -69,6 +69,7 @@ func pick[T any](items []T) T { return random.RandomChoice(items) }
 
 // wireEvent is the subset of the v1/v2 JSON frame the driver reads.
 type wireEvent struct {
+	DID    string `json:"did"`
 	Cursor uint64 `json:"cursor"`
 	TimeUS int64  `json:"time_us"`
 	Kind   string `json:"kind"`
@@ -251,6 +252,18 @@ func runSubscribe() {
 	}
 	logf("subscribe: tip probe saw seq %d", tip)
 
+	// Rarely, run the stalled-reader mode instead of a boundary case: it
+	// is the only way to reach the adversarial-slow shed. The detector
+	// requires lag > 100k events (no config knob), so it needs a
+	// deep unclamped replay — only possible while the lookback floor is
+	// inactive (Profile A).
+	forceStall := os.Getenv("WORKLOAD_FORCE_STALL") == "1"
+	if (forceStall || pick([]int{0, 1, 2, 3, 4, 5, 6, 7}) == 0) &&
+		tip > 120_000 && probeFloor(ctx, base) == 0 {
+		runStalledReader(base)
+		return
+	}
+
 	v2 := pick([]bool{true, false})
 	endpoint := "/subscribe"
 	if v2 {
@@ -424,6 +437,76 @@ func runSubscribe() {
 	logf("subscribe: done case=%s events=%d first=%d", c.name, got, first)
 }
 
+// runStalledReader connects to v1 at cursor=1 (a >100k-event lag when
+// the archive is deep) and drains roughly one frame per second — far
+// below the 5 events/s adversarial floor but steady enough that no
+// single server write blocks into the 5s frame-write timeout. Sustained
+// past the slow window this is exactly what the shed detector exists to
+// drop; the SUT-side probe is the success signal, so this command
+// asserts nothing and just observes the close.
+func runStalledReader(base string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	res := dial(ctx, base+"/subscribe?cursor=1")
+	if res.err != nil || res.conn == nil {
+		logf("stall: connect failed (transient): %v", res.err)
+		return
+	}
+	defer res.conn.Close(websocket.StatusNormalClosure, "done")
+	res.conn.SetReadLimit(1 << 24)
+	logf("stall: connected at cursor=1; draining slowly")
+	start := time.Now()
+	var frames int
+	// The pace threads a needle. A blocked server write is killed by the
+	// 5s frame-write timeout, and kernel buffer space frees only when the
+	// client reads — so reads must come more often than every 5s. But
+	// each read pulls a ~4 KiB bufio fill (~13 small frames), so reads
+	// must come less often than every ~2.6s or the scan rate stays at or
+	// above the 5 events/s adversarial floor. One read per 4s lands at
+	// roughly 3 events/s: slow enough to be adversarial, fast enough to
+	// keep every write under the timeout.
+	for time.Since(start) < 100*time.Second {
+		rctx, rcancel := context.WithTimeout(ctx, 15*time.Second)
+		_, _, err := res.conn.Read(rctx)
+		rcancel()
+		if err != nil {
+			logf("stall: connection ended after %d frames in %s: %v", frames, time.Since(start), err)
+			return
+		}
+		frames++
+		time.Sleep(4 * time.Second)
+	}
+	logf("stall: still connected after %d frames in %s (not shed)", frames, time.Since(start))
+}
+
+// probeDIDs collects a few distinct DIDs from the live tail so the
+// backfill driver can run a DID-selective plan. Returns nil on failure.
+func probeDIDs(ctx context.Context, base string) []string {
+	res := dial(ctx, base+"/subscribe-v2")
+	if res.err != nil || res.conn == nil {
+		return nil
+	}
+	defer res.conn.Close(websocket.StatusNormalClosure, "probe done")
+	res.conn.SetReadLimit(1 << 24)
+	seen := map[string]bool{}
+	var dids []string
+	for len(dids) < 5 {
+		rctx, rcancel := context.WithTimeout(ctx, 10*time.Second)
+		_, data, err := res.conn.Read(rctx)
+		rcancel()
+		if err != nil {
+			break
+		}
+		var ev wireEvent
+		if json.Unmarshal(data, &ev) != nil || ev.DID == "" || seen[ev.DID] {
+			continue
+		}
+		seen[ev.DID] = true
+		dids = append(dids, ev.DID)
+	}
+	return dids
+}
+
 // ── backfill driver ───────────────────────────────────────────────────
 
 func runBackfill() {
@@ -444,7 +527,7 @@ func runBackfill() {
 	// of whole segments, which is the only path that drives getBlock.
 	// The collections are the ones the simulator generates.
 	filtered := false
-	switch pick([]string{"none", "none", "one", "two"}) {
+	switch pick([]string{"none", "none", "one", "two", "dids", "dids"}) {
 	case "one":
 		filtered = true
 		opts = append(opts, jetstream.WithCollections([]string{
@@ -453,6 +536,16 @@ func runBackfill() {
 	case "two":
 		filtered = true
 		opts = append(opts, jetstream.WithCollections([]string{"app.bsky.feed.post", "app.bsky.feed.like"}))
+	case "dids":
+		// A DID filter (a handful of ~200 sim accounts) is sparse enough
+		// that planBackfill drops below the whole-segment density
+		// threshold and returns block ranges — the only plan shape that
+		// makes the client call getBlock. Collection filters (1-2 of 3
+		// collections) never get near the threshold.
+		if dids := probeDIDs(ctx, base); len(dids) > 0 {
+			filtered = true
+			opts = append(opts, jetstream.WithDIDs(dids[:1+int(random.GetRandom()%uint64(len(dids)))]))
+		}
 	}
 	if pick([]bool{true, false}) {
 		opts = append(opts, jetstream.WithZstdCompression())

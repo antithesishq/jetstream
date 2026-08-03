@@ -74,12 +74,23 @@ services:
       JETSTREAM_PLC_URL: http://jetstream-simulator:7777
       JETSTREAM_DATA_DIR: /data
       JETSTREAM_DEBUG_ADDR: ":6060"
-      # Profile B (floor-active): a 45s lookback with ~20s compaction
-      # makes the below-floor cursor cases reachable — the floor advances
-      # every time compaction's force-rotate seals a segment. Do not go
-      # below ~30s or honest reconnects trip the slow-handoff detector.
-      # Profile A (shipped default) = drop this var (36h flag default).
-      JETSTREAM_CURSOR_LOOKBACK: 45s
+      # Two lookback profiles alternate across runs. Profile A (shipped
+      # default) = drop JETSTREAM_CURSOR_LOOKBACK (36h flag default);
+      # it is the only profile where the >100k-event lag needed by the
+      # slow-shed detector is reachable. Profile B (floor-active) =
+      # JETSTREAM_CURSOR_LOOKBACK=45s with ~20s compaction, which makes
+      # the below-floor cursor cases reachable. Do not go below ~30s or
+      # honest reconnects trip the slow-handoff detector.
+      # JETSTREAM_CURSOR_LOOKBACK: 45s
+      # A short slow-window makes the adversarial-slow shed reachable
+      # inside a 15-minute run (default 60s; the detector's 100k-event
+      # lag threshold has no knob and stays at its default).
+      JETSTREAM_SUBSCRIBE_SLOW_WINDOW: 15s
+      # The shed detector samples once per ReadFrom batch. At the
+      # default 1024-event batch a stalled reader draining 1 frame/s
+      # yields one sample per ~17 min, so the 15s window never gets a
+      # second sample. 16-event batches sample every ~16s.
+      JETSTREAM_SUBSCRIBE_READ_BATCH: "16"
       JETSTREAM_COMPACTION_INTERVAL: 20s
       JETSTREAM_COMPACTION_TOMBSTONE_CAP: "1"
       JETSTREAM_SUBSCRIBE_READ_LOG_RETENTION_BYTES: "16777216"
