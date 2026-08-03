@@ -1,6 +1,9 @@
 package subscribe
 
-import "github.com/prometheus/client_golang/prometheus"
+import (
+	"github.com/bluesky-social/jetstream/internal/dst"
+	"github.com/prometheus/client_golang/prometheus"
+)
 
 const (
 	metricsNamespace = "jetstream"
@@ -251,6 +254,9 @@ func (m *Metrics) incHotReads() {
 	m.HotReads.Inc()
 }
 func (m *Metrics) incColdReads() {
+	// The DST probe sits here rather than at Tail's two call sites so the
+	// cold-read seam has exactly one assertion callsite.
+	dst.SubscribeColdReadServed()
 	if m == nil {
 		return
 	}

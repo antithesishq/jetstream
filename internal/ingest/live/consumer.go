@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/bluesky-social/jetstream/internal/dst"
 	"github.com/bluesky-social/jetstream/internal/ingest"
 	"github.com/bluesky-social/jetstream/internal/obs"
 	"github.com/bluesky-social/jetstream/internal/store"
@@ -454,6 +455,7 @@ func (c *Consumer) Run(ctx context.Context) error {
 		// a pebble-backed StateStore + identity cache.
 		Verifier: gt.Some(c.cfg.Verifier),
 		OnReconnect: gt.Some(func(attempt int, delay time.Duration) {
+			dst.LiveConsumerReconnected()
 			c.cfg.Metrics.incReconnects()
 			c.logger.WarnContext(ctx, "reconnecting",
 				"attempt", attempt,

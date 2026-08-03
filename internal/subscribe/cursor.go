@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/bluesky-social/jetstream/internal/dst"
 	"github.com/bluesky-social/jetstream/internal/manifest"
 	"github.com/bluesky-social/jetstream/segment"
 	"github.com/cockroachdb/pebble/vfs"
@@ -163,6 +164,11 @@ func ResolveCursor(raw string, env CursorEnv) (CursorPlan, error) {
 		// future", so it also drops to live rather than falling through to
 		// seq replay or the RejectBelowFloor too-old rejection.
 		if env.NextSeq == 0 || uint64(n) >= env.NextSeq {
+			if env.NextSeq == 0 {
+				dst.CursorResolvedWriterNotStarted()
+			} else {
+				dst.CursorFutureSeqServedLiveTip()
+			}
 			return CursorPlan{Mode: ModeLive, Requested: n, Clamped: true}, nil
 		}
 		startSeq := uint64(n)
@@ -190,8 +196,10 @@ func ResolveCursor(raw string, env CursorEnv) (CursorPlan, error) {
 				// instead of silently skipping (requestedSeq, floorSeq]. v1
 				// keeps the legacy silent clamp for wire compatibility.
 				if env.RejectBelowFloor {
+					dst.CursorV2RejectedBelowFloor()
 					return CursorPlan{}, fmt.Errorf("%w: cursor %d below lookback floor %d; re-backfill from your last seq", ErrCursorTooOld, n, floorSeq)
 				}
+				dst.CursorV1ClampedBelowFloor()
 				startSeq = floorSeq
 				plan.Clamped = true
 			}
@@ -229,6 +237,7 @@ func ResolveCursor(raw string, env CursorEnv) (CursorPlan, error) {
 	if env.Manifest != nil && env.Lookback > 0 {
 		floorSeq, _ := env.Manifest.LookbackFloor(env.Lookback)
 		if plan.StartSeq < floorSeq {
+			dst.CursorTimestampFloorClamped()
 			plan.StartSeq = floorSeq
 			plan.Clamped = true
 		}
@@ -300,6 +309,7 @@ func translateTimeUSToSeq(env CursorEnv, timeUS int64) (uint64, bool, error) {
 		return candidate.MinSeq, false, nil
 	}
 
+	dst.CursorTranslateOpenedSegment()
 	r, err := segment.Open(segment.ReaderConfig{Path: candidate.Path, FS: env.FS, SkipChecksum: true})
 	if err != nil {
 		return 0, false, fmt.Errorf("open seg %d: %w", candidate.Idx, err)

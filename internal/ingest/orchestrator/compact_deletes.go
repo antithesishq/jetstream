@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/bluesky-social/jetstream/internal/crashpoint"
+	"github.com/bluesky-social/jetstream/internal/dst"
 	"github.com/bluesky-social/jetstream/internal/ingest"
 	"github.com/bluesky-social/jetstream/internal/obs"
 	"github.com/bluesky-social/jetstream/internal/tombstone"
@@ -209,6 +210,7 @@ func (o *Orchestrator) runDeleteCompaction(ctx context.Context, mode compactionM
 			}
 			current = chunkEnd
 		}
+		dst.CompactionPassCompleted()
 		o.logger.InfoContext(ctx, "delete compaction pass complete",
 			"watermark", targetWatermark,
 			"mode", mode,
@@ -426,6 +428,7 @@ sendLoop:
 			if info, err := statStorageFS(o.cfg.FS, r.file.Path); err == nil {
 				o.cfg.Metrics.addCompactionBytesRewritten(info.Size())
 			}
+			dst.CompactionRewroteSegment()
 			o.logger.Info("compaction rewrote segment",
 				"segment", r.file.Path,
 				"rows_dropped", r.result.RowsDropped,

@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/bluesky-social/jetstream/api/jetstream"
+	"github.com/bluesky-social/jetstream/internal/dst"
 	"github.com/bluesky-social/jetstream/internal/ingest"
 	"github.com/bluesky-social/jetstream/internal/manifest"
 	"github.com/jcalabro/atmos"
@@ -88,6 +89,7 @@ func newPlanBackfillHandler(src SegmentSource, cfg PlanConfig) xrpcserver.Handle
 		if err != nil {
 			return nil, err
 		}
+		dst.PlanBackfillServed()
 		return out, nil
 	})
 }

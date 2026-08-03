@@ -15,6 +15,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/bluesky-social/jetstream/internal/dst"
 	"github.com/bluesky-social/jetstream/internal/ingest"
 	"github.com/bluesky-social/jetstream/internal/lifecycle"
 	"github.com/bluesky-social/jetstream/internal/manifest"
@@ -140,9 +141,11 @@ func serve(w http.ResponseWriter, r *http.Request, deps Subscription, logger *sl
 				// Never serve frames the client can't decode: an unknown or
 				// retired dictionary ID is a hard 400 carrying the current
 				// ID, so the client re-fetches and reconnects.
+				dst.SubscribeV2DictRejected()
 				http.Error(w, fmt.Sprintf("%s %d; current dictionary id is %d (fetch it via getZstdDictionary and reconnect)", ZstdDictRejectedMarker, id, DictionaryV2ID), http.StatusBadRequest)
 				return
 			}
+			dst.SubscribeV2ZstdNegotiated()
 			wantZstd = true
 		}
 	} else {
@@ -566,6 +569,7 @@ func runSubscriberLoop(
 			lag = tip - cursor
 		}
 		if slowDetector.observe(cursor, lag) {
+			dst.SubscriberShedAdversariallySlow()
 			deps.Metrics.incAdversarialDrops()
 			logger.Warn("dropped adversarially slow subscriber", "cursor", cursor, "lag", lag)
 			return

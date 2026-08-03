@@ -45,7 +45,9 @@ RUN --mount=type=cache,target=/go/pkg/mod \
     go build -tags antithesis -trimpath -buildvcs=false \
       -o /out/jetstream ./cmd/jetstream && \
     go build -tags antithesis -trimpath -buildvcs=false \
-      -o /out/simulator ./cmd/simulator
+      -o /out/simulator ./cmd/simulator && \
+    go build -tags antithesis -trimpath -buildvcs=false \
+      -o /out/jetstream-workload ./antithesis/workload/cmd/workload
 
 # ──────────────────────────────────────────────────────────────────────
 FROM debian:stable-slim AS runtime
@@ -77,7 +79,16 @@ RUN apt-get update && \
 
 COPY antithesis/setup-complete.sh /usr/local/bin/setup-complete.sh
 COPY antithesis/workload/entrypoint.sh /usr/local/bin/workload-entrypoint.sh
-RUN chmod +x /usr/local/bin/setup-complete.sh /usr/local/bin/workload-entrypoint.sh && \
-    mkdir -p /opt/antithesis/test/v1/main
+RUN chmod +x /usr/local/bin/setup-complete.sh /usr/local/bin/workload-entrypoint.sh
+
+# The instrumented driver binary, its symbols, and the test template.
+# The binary lives inside the template as helper_workload (Antithesis
+# ignores helper_-prefixed files as commands); the test commands are
+# relative symlinks to it, and the driver dispatches on argv[0].
+# Relative links survive snouty's host-side template extraction, which
+# an absolute /usr/local/bin target does not.
+COPY --from=build /instrumented/symbols/*.sym.tsv /symbols/
+COPY antithesis/test/v1/ /opt/antithesis/test/v1/
+COPY --from=build /out/jetstream-workload /opt/antithesis/test/v1/main/helper_workload
 
 ENTRYPOINT ["/usr/local/bin/workload-entrypoint.sh"]

@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/bluesky-social/jetstream/internal/crashpoint"
+	"github.com/bluesky-social/jetstream/internal/dst"
 	"github.com/bluesky-social/jetstream/internal/store"
 	"github.com/cockroachdb/pebble"
 	"github.com/jcalabro/atmos"
@@ -849,6 +850,7 @@ func (s *Store) OnFail(ctx context.Context, did atmos.DID, host string, failErr 
 		s.metrics.incOnFailErrors()
 		return err
 	}
+	dst.BackfillRepoDownloadFailed()
 
 	now := timeNow()
 	// host is the server the failing request was sent to (post-redirect),

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/bluesky-social/jetstream/api/jetstream"
+	"github.com/bluesky-social/jetstream/internal/dst"
 	"github.com/bluesky-social/jetstream/internal/ingest"
 	"github.com/bluesky-social/jetstream/segment"
 	"github.com/jcalabro/atmos/xrpc"
@@ -132,6 +133,7 @@ func (h *getBlockHandler) ServeXRPC(ctx context.Context, w http.ResponseWriter, 
 		result = resultError
 	}
 	if rec.status == http.StatusOK {
+		dst.GetBlockServed()
 		served = rec.bytes
 	}
 	if span != nil {

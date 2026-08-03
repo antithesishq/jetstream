@@ -1,7 +1,7 @@
 ---
 sut_path: /home/exedev/jetstream
-commit: effb81ca91bddeaec01f22cce008ad865082de49
-updated: 2026-08-02
+commit: 4dbe49b33dd804118e6737bf3b422300caf74142
+updated: 2026-08-03
 external_references:
   - path: https://github.com/bluesky-social/jetstream/issues
     why: User opted in to the issue tracker. Used to source and validate regression-target properties. Every issue-derived property cites primary evidence (mechanism in code, fix commit, attached logs/profiles), not the issue's description. Two issues were checked and rejected as non-defects — #57 (maintainer-confirmed oracle hallucination) and #318 (feature proposal) — and no property is built on either.
@@ -276,6 +276,17 @@ against a real filesystem.
 
 ### cursor-policy-v1-clamps-v2-rejects — Ten cursor boundary cases, two endpoint contracts
 
+> **Implementation status (2026-08-03): PARTIALLY IMPLEMENTED.**
+> `parallel_driver_subscribe` (antithesis/workload) draws from the 13-value
+> cursor menu and asserts: malformed→400 on both endpoints, v1 never 400s a
+> well-formed cursor, timestamp cursors never rejected as too old, in-window
+> replay starts at/after the cursor, v2 too-old body carries the floor.
+> SUT probes landed at every resolver branch (internal/dst): v1 clamp, v2
+> reject, future-seq live-tip, NextSeq==0 `Unreachable`, timestamp floor
+> clamp, translate-opened-segment. **Not yet:** the paired same-floor
+> v1-vs-v2 comparison, first-delivered-seq-below-floor check on v1, and
+> Profile B (floor-active) runs that make cases 4/6 reachable.
+
 | | |
 |---|---|
 | **Priority** | **P2** (lowered from P1 by evaluation: 9 of 10 boundary cases are already pinned by named tests in `cursor_test.go`/`handler_integration_test.go`, plus `FuzzResolveCursor`, plus KILLED mutant `m032_v2_below_floor_silent_clamp` — which is verbatim this property's Why-It-Matters. `TestResolveCursor_ZeroLookbackDisablesClamp` also resolves open question 1. **Rescope to** the one clause faults reach: cursor resolution doing file I/O before the upgrade under CPU throttle, where an I/O fault must produce a retryable 503 and not a permanent 400) |
@@ -292,6 +303,16 @@ against a real filesystem.
 - Do real v1 consumers still send timestamp cursors to `/subscribe-v2`? If not, the asymmetry guards an unnecessary behaviour rather than a live contract. `(needs human input — check `open-questions.md` first; most were settled in the interview)`
 
 ### v2-zstd-negotiation-never-undecodable — The server never sends a frame the client cannot decode
+
+> **Implementation status (2026-08-03): PARTIALLY IMPLEMENTED.**
+> `parallel_driver_subscribe` negotiates dict-zstd on ~40% of v2 connects,
+> asserts every binary frame decodes under the negotiated dictionary,
+> asserts a never-negotiated binary frame is a violation, probes a bogus
+> `?zstdDictionary=` (expects 400 + `unknown zstd dictionary id` marker),
+> and `Reachable`-marks the first decoded frame (anti-vacuity). SUT probes:
+> zstd negotiated, dict rejected. **Not yet:** dictionary rotation (Q19
+> dictA/dictB flip), both `refreshDict` client arms, deflate-offer clause,
+> loss-across-renegotiation.
 
 > **Q19: no second image needed.** Rotate by copying the embedded dictionary and
 > overwriting **bytes 4–8** — the little-endian uint32 ID per RFC 8878, verified at

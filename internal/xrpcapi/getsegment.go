@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/bluesky-social/jetstream/internal/dst"
 	"github.com/bluesky-social/jetstream/internal/ingest"
 	"github.com/bluesky-social/jetstream/segment"
 	"github.com/jcalabro/atmos/xrpc"
@@ -86,6 +87,11 @@ func (h *getSegmentHandler) ServeXRPC(ctx context.Context, w http.ResponseWriter
 	// statusRecorder.ReadFrom delegation. Per the xrpcserver.Handler contract
 	// we MUST return nil after this point: the response may already be
 	// partially written, so an error envelope is no longer possible.
+	if r.HTTPReq.Header.Get("Range") != "" {
+		dst.GetSegmentServedRanged()
+	} else {
+		dst.GetSegmentServedFull()
+	}
 	http.ServeContent(w, r.HTTPReq, name, info.ModTime(), f)
 	return nil
 }

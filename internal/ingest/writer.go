@@ -10,6 +10,7 @@ import (
 	"sort"
 	"sync"
 
+	"github.com/bluesky-social/jetstream/internal/dst"
 	"github.com/bluesky-social/jetstream/internal/obs"
 	"github.com/bluesky-social/jetstream/internal/store"
 	"github.com/bluesky-social/jetstream/segment"
@@ -688,6 +689,7 @@ func (w *Writer) rotateLocked(ctx context.Context) error {
 		w.cfg.Metrics.setActiveSegBytes(0)
 		w.cfg.Metrics.incSegmentsRotated()
 
+		dst.SegmentRotated()
 		w.cfg.Logger.InfoContext(ctx, "rotated segment", "new_index", w.activeIdx)
 		return nil
 	})

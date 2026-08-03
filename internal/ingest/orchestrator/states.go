@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/bluesky-social/jetstream/internal/dst"
 	"github.com/bluesky-social/jetstream/internal/lifecycle"
 )
 
@@ -29,6 +30,7 @@ func (o *Orchestrator) writeMergingPhase() error {
 	o.cfg.Metrics.observeState("write_phase_merging", time.Since(start).Seconds())
 	o.cfg.Metrics.incTransition(lifecycle.PhaseBootstrap, lifecycle.PhaseMerging)
 	o.cfg.Metrics.setPhase(PhaseGaugeMerging)
+	dst.PhaseMergingReached()
 	return nil
 }
 
@@ -42,5 +44,6 @@ func (o *Orchestrator) writeSteadyStatePhase() error {
 	o.cfg.Metrics.observeState("write_phase_steady", time.Since(start).Seconds())
 	o.cfg.Metrics.incTransition(lifecycle.PhaseMerging, lifecycle.PhaseSteadyState)
 	o.cfg.Metrics.setPhase(PhaseGaugeSteadyState)
+	dst.PhaseSteadyStateReached()
 	return nil
 }

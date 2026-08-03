@@ -100,3 +100,4 @@ services:
         condition: service_healthy
     environment:
       NO_COLOR: "1"
+      WORKLOAD_JETSTREAM_URL: http://jetstream-server:8080
