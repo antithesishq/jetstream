@@ -82,6 +82,17 @@ budgets, and simulator sizing per the scratchbook table
 Profile B (45s lookback) and the #289-regime profile are launch-time
 variants for later runs.
 
+## First run result
+
+Run `70373b88dd07451cbf6bc3e7bad01358-58-10` (15 min, 2026-08-03,
+branch `antithesis-dst`, commit 766e70a) completed with **29/29
+properties passing, zero counterexamples**. The setup checklist is
+confirmed against the report: "Software was instrumented", "Symbols were
+uploaded", "Thread pausing was enabled", "No Antithesis session errors",
+SDK cataloged as Go 0.7.2, and the bootstrap property
+**"jetstream serve started"** was reached. No container exits or crashes.
+The harness is ready for `antithesis-workload`.
+
 ## Deferred to `antithesis-workload`
 
 - The merged sim+oracle workload binary (`cmd/` target linking
