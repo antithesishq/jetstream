@@ -152,8 +152,12 @@ func serve(w http.ResponseWriter, r *http.Request, deps Subscription, logger *sl
 		wantZstd = values.Get("compress") == "true" ||
 			strings.Contains(r.Header.Get("Socket-Encoding"), "zstd")
 		if wantZstd && strings.Contains(r.Header.Get("Sec-WebSocket-Extensions"), "permessage-deflate") {
+			dst.V1BothCompressionSchemesRefused()
 			http.Error(w, "choose one compression scheme: custom zstd (compress=true / Socket-Encoding: zstd) or RFC 7692 permessage-deflate, not both", http.StatusBadRequest)
 			return
+		}
+		if wantZstd {
+			dst.V1CustomZstdOptIn()
 		}
 	}
 
@@ -303,6 +307,7 @@ func serve(w http.ResponseWriter, r *http.Request, deps Subscription, logger *sl
 		scheme = compressionSchemeZstd
 	case compressionMode != websocket.CompressionDisabled &&
 		strings.Contains(r.Header.Get("Sec-WebSocket-Extensions"), "permessage-deflate"):
+		dst.V1DeflateNegotiated()
 		scheme = compressionSchemeDeflate
 	}
 	defer func() { _ = conn.CloseNow() }()
@@ -350,6 +355,7 @@ func serve(w http.ResponseWriter, r *http.Request, deps Subscription, logger *sl
 	if requireHello {
 		select {
 		case <-helloCh:
+			dst.RequireHelloGateOpened()
 		case <-ctx.Done():
 			return
 		}
@@ -404,6 +410,7 @@ func runReader(
 				return
 			}
 			filterPtr.Store(newFilter)
+			dst.OptionsUpdateApplied()
 			deps.Metrics.incOptionsUpdates()
 			signalHello()
 		default:
@@ -523,6 +530,7 @@ func runSubscriberLoop(
 			}
 
 			if max := f.MaxMessageSizeBytes(); max > 0 && uint32(len(body)) > max {
+				dst.OversizeEventDropped()
 				deps.Metrics.incEventsOversize()
 				continue
 			}

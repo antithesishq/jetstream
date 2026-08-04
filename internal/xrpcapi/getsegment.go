@@ -41,6 +41,7 @@ func (h *getSegmentHandler) ServeXRPC(ctx context.Context, w http.ResponseWriter
 	if !ok {
 		// Error name must match the lexicon's declared SegmentNotFound, not
 		// the generic NotFound, so clients matching on the published name work.
+		dst.GetSegmentUnknownName404()
 		return &xrpc.Error{StatusCode: http.StatusNotFound, Name: "SegmentNotFound", Message: "segment not found"}
 	}
 

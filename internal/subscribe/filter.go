@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/bluesky-social/jetstream/internal/dst"
+
 	"github.com/bluesky-social/jetstream/segment"
 	"github.com/jcalabro/atmos"
 )
@@ -302,6 +304,7 @@ func (f *Filter) Wants(evt *segment.Event) bool {
 	}
 	if f.wantedDIDs != nil {
 		if _, ok := f.wantedDIDs[evt.DID]; !ok {
+			dst.FilterDroppedByDIDFilter()
 			return false
 		}
 	}
@@ -326,9 +329,11 @@ func (f *Filter) Wants(evt *segment.Event) bool {
 	}
 	for _, prefix := range f.wantedCollections.prefixes {
 		if strings.HasPrefix(evt.Collection, prefix) {
+			dst.FilterPrefixCollectionMatched()
 			return true
 		}
 	}
+	dst.FilterDroppedByCollectionFilter()
 	return false
 }
 

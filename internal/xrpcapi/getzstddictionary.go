@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/bluesky-social/jetstream/api/jetstream"
+	"github.com/bluesky-social/jetstream/internal/dst"
 	"github.com/jcalabro/atmos/xrpc"
 	"github.com/jcalabro/atmos/xrpcserver"
 )
@@ -47,6 +48,7 @@ func (h *getZstdDictionaryHandler) ServeXRPC(_ context.Context, w http.ResponseW
 	case err != nil && r.Params.Has("id"):
 		return xrpcserver.InvalidRequest("id must be an integer zstd dictionary ID")
 	case r.Params.Has("id") && (id <= 0 || uint64(id) != uint64(h.dict.ID)):
+		dst.GetZstdDictionaryWrongID404()
 		return &xrpc.Error{
 			StatusCode: http.StatusNotFound,
 			Name:       jetstream.ErrJetstreamGetZstdDictionary_DictionaryNotFound,
@@ -54,6 +56,7 @@ func (h *getZstdDictionaryHandler) ServeXRPC(_ context.Context, w http.ResponseW
 		}
 	}
 
+	dst.GetZstdDictionaryServed()
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("ETag", fmt.Sprintf("%q", fmt.Sprintf("zstd-dict-%d", h.dict.ID)))
 	// Immutable for a given ID; a year of public caching lets a CDN absorb

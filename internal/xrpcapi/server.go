@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/bluesky-social/jetstream/internal/dst"
 	"github.com/bluesky-social/jetstream/internal/manifest"
 	"github.com/jcalabro/atmos/xrpc"
 	"github.com/jcalabro/atmos/xrpcserver"
@@ -128,6 +129,7 @@ func withReady(ready ReadyFunc, h xrpcserver.Handler) xrpcserver.Handler {
 	}
 	return xrpcserver.HandlerFunc(func(ctx context.Context, w http.ResponseWriter, r *xrpcserver.Request) error {
 		if err := ready(ctx); err != nil {
+			dst.XrpcRejectedNotReady()
 			return &xrpc.Error{
 				StatusCode: http.StatusServiceUnavailable,
 				Name:       "ServiceUnavailable",

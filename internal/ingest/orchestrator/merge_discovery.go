@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net/http"
 
+	"github.com/bluesky-social/jetstream/internal/dst"
 	"github.com/bluesky-social/jetstream/internal/ingest/backfill"
 	"github.com/bluesky-social/jetstream/internal/obs"
 	"github.com/bluesky-social/jetstream/internal/store"
@@ -98,6 +99,7 @@ func (r *mergeRunner) maybeWriteDiscoveredRow(ctx context.Context, entry atmossy
 	if err := r.store.Set(backfill.RepoKey(did), enc, store.SyncWrites); err != nil {
 		return fmt.Errorf("orchestrator: merge: discovery write %s: %w", did, err)
 	}
+	dst.MergeDiscoveryDiscoveredDID()
 	r.metrics.incMergeDIDsDiscoveredPostBootstrap()
 	r.logger.InfoContext(ctx, "discovered post-bootstrap DID", "did", did)
 	return nil

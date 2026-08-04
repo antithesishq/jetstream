@@ -157,3 +157,114 @@ func GetSegmentServedRanged() {
 func GetBlockServed() {
 	assert.Reachable("getBlock served a block", nil)
 }
+
+// ── Reachability-analysis sweep (2026-08-04) ─────────────────────────
+// Coverage probes measuring how well the workload explores the state
+// space. See antithesis/scratchbook/reachability-analysis.md for the
+// per-probe hypotheses.
+
+// Subscribe filters and wire options.
+
+func FilterDroppedByDIDFilter() {
+	assert.Reachable("a DID filter dropped an event for a subscriber", nil)
+}
+
+func FilterDroppedByCollectionFilter() {
+	assert.Reachable("a collection filter dropped a commit for a subscriber", nil)
+}
+
+func FilterPrefixCollectionMatched() {
+	assert.Reachable("a prefix collection pattern matched a commit", nil)
+}
+
+func OptionsUpdateApplied() {
+	assert.Reachable("a subscriber applied an options_update", nil)
+}
+
+func RequireHelloGateOpened() {
+	assert.Reachable("a requireHello subscriber sent its hello and unblocked", nil)
+}
+
+func OversizeEventDropped() {
+	assert.Reachable("an event was dropped by maxMessageSizeBytes", nil)
+}
+
+func SyncEventSkippedOnV1Wire() {
+	assert.Reachable("a #sync event was skipped on the v1 wire", nil)
+}
+
+func V1DeflateNegotiated() {
+	assert.Reachable("a v1 subscriber negotiated permessage-deflate", nil)
+}
+
+func V1CustomZstdOptIn() {
+	assert.Reachable("a v1 subscriber opted into custom zstd compression", nil)
+}
+
+func V1BothCompressionSchemesRefused() {
+	assert.Reachable("a v1 connect offering both compression schemes was refused", nil)
+}
+
+func HotReadServed() {
+	assert.Reachable("a subscriber read was served by the readable log", nil)
+}
+
+// Archive egress, additional surfaces.
+
+func ListSegmentsServed() {
+	assert.Reachable("listSegments served a listing", nil)
+}
+
+func GetZstdDictionaryServed() {
+	assert.Reachable("getZstdDictionary served the dictionary", nil)
+}
+
+func GetZstdDictionaryWrongID404() {
+	assert.Reachable("getZstdDictionary refused a mismatched id with 404", nil)
+}
+
+func GetSegmentUnknownName404() {
+	assert.Reachable("getSegment refused an unknown segment name with 404", nil)
+}
+
+func PlanBackfillPaginated() {
+	assert.Reachable("planBackfill truncated a plan at a work-unit boundary", nil)
+}
+
+func XrpcRejectedNotReady() {
+	assert.Reachable("an XRPC request was refused because the archive is not ready", nil)
+}
+
+// Ingest, live, backfill, orchestrator.
+
+func ReadableLogEvicted() {
+	assert.Reachable("the readable log evicted entries to stay in budget", nil)
+}
+
+func BackfillAsyncFlushCompleted() {
+	assert.Reachable("an async backfill segment flush completed", nil)
+}
+
+func MergeDiscoveryDiscoveredDID() {
+	assert.Reachable("merge discovery found a DID created during bootstrap", nil)
+}
+
+func LiveAsyncResyncObserved() {
+	assert.Reachable("an async-resync #sync event arrived on the live path", nil)
+}
+
+func StaleAsyncResyncDropped() {
+	assert.Reachable("a stale-ordered async resync was dropped", nil)
+}
+
+func BackfillRetrySucceeded() {
+	assert.Reachable("a failed-repo retry succeeded", nil)
+}
+
+func RecoveredIntoMergingPhase() {
+	assert.Reachable("the orchestrator resumed a crashed run from the merging phase", nil)
+}
+
+func RecoveredIntoSteadyStatePhase() {
+	assert.Reachable("the orchestrator resumed a crashed run from the steady-state phase", nil)
+}

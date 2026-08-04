@@ -5,6 +5,7 @@ import (
 	"strconv"
 
 	"github.com/bluesky-social/jetstream/api/jetstream"
+	"github.com/bluesky-social/jetstream/internal/dst"
 	"github.com/bluesky-social/jetstream/internal/ingest"
 	"github.com/jcalabro/atmos/xrpcserver"
 	"github.com/jcalabro/gt"
@@ -62,6 +63,7 @@ func newListSegmentsHandler(src SegmentSource) xrpcserver.Handler {
 		if more {
 			out.Cursor = gt.Some(strconv.FormatUint(nextIdx, 10))
 		}
+		dst.ListSegmentsServed()
 		return out, nil
 	})
 }

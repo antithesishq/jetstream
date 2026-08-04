@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sync"
 
+	"github.com/bluesky-social/jetstream/internal/dst"
 	"github.com/bluesky-social/jetstream/internal/obs"
 	"github.com/bluesky-social/jetstream/segment"
 	"go.opentelemetry.io/otel/trace"
@@ -97,6 +98,9 @@ func (p *asyncFlushPipeline) commit() {
 
 func (p *asyncFlushPipeline) finish(result asyncFlushResult) {
 	err := p.writer.commitAsyncFlush(context.Background(), result.job, result.frame)
+	if err == nil {
+		dst.BackfillAsyncFlushCompleted()
+	}
 	result.job.done <- asyncFlushDone{err: err}
 	close(result.job.done)
 }

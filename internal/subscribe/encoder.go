@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 
+	"github.com/bluesky-social/jetstream/internal/dst"
 	"github.com/bluesky-social/jetstream/segment"
 	"github.com/jcalabro/atmos/api/comatproto"
 	"github.com/jcalabro/atmos/cbor"
@@ -30,6 +31,7 @@ func Encode(evt *segment.Event) ([]byte, error) {
 	case segment.KindSync:
 		// v1 jetstream did not emit #sync events. The archive path is
 		// authoritative for #sync; the v1-compat wire format stays clean.
+		dst.SyncEventSkippedOnV1Wire()
 		return nil, errSkipEvent
 	default:
 		return nil, fmt.Errorf("subscribe: unknown event kind %d", evt.Kind)

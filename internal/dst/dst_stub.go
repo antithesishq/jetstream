@@ -31,3 +31,31 @@ func PlanBackfillServed()     {}
 func GetSegmentServedFull()   {}
 func GetSegmentServedRanged() {}
 func GetBlockServed()         {}
+
+func FilterDroppedByDIDFilter()        {}
+func FilterDroppedByCollectionFilter() {}
+func FilterPrefixCollectionMatched()   {}
+func OptionsUpdateApplied()            {}
+func RequireHelloGateOpened()          {}
+func OversizeEventDropped()            {}
+func SyncEventSkippedOnV1Wire()        {}
+func V1DeflateNegotiated()             {}
+func V1CustomZstdOptIn()               {}
+func V1BothCompressionSchemesRefused() {}
+func HotReadServed()                   {}
+
+func ListSegmentsServed()          {}
+func GetZstdDictionaryServed()     {}
+func GetZstdDictionaryWrongID404() {}
+func GetSegmentUnknownName404()    {}
+func PlanBackfillPaginated()       {}
+func XrpcRejectedNotReady()        {}
+
+func ReadableLogEvicted()            {}
+func BackfillAsyncFlushCompleted()   {}
+func MergeDiscoveryDiscoveredDID()   {}
+func LiveAsyncResyncObserved()       {}
+func StaleAsyncResyncDropped()       {}
+func BackfillRetrySucceeded()        {}
+func RecoveredIntoMergingPhase()     {}
+func RecoveredIntoSteadyStatePhase() {}

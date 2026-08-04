@@ -223,6 +223,7 @@ func (c *Consumer) dropStaleOrderedAsyncResync(ctx context.Context, evt streamin
 	if len(segEvts) == 0 || segEvts[0].Kind != segment.KindSync {
 		return false, nil
 	}
+	dst.LiveAsyncResyncObserved()
 	state, err := c.cfg.SyncStateStore.LoadChain(ctx, atmos.DID(segEvts[0].DID))
 	if err != nil {
 		return false, fmt.Errorf("livestream: async resync ordering guard: %w", err)
@@ -230,6 +231,7 @@ func (c *Consumer) dropStaleOrderedAsyncResync(ctx context.Context, evt streamin
 	if state == nil || state.Rev <= segEvts[0].Rev {
 		return false, nil
 	}
+	dst.StaleAsyncResyncDropped()
 	c.cfg.Metrics.incStaleResyncsDropped()
 	c.logger.WarnContext(ctx, "dropped stale-ordered async resync",
 		"did", segEvts[0].DID,

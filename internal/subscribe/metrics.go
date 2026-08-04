@@ -248,6 +248,7 @@ func (m *Metrics) observeCursorResolveSeconds(d float64) {
 }
 
 func (m *Metrics) incHotReads() {
+	dst.HotReadServed()
 	if m == nil {
 		return
 	}

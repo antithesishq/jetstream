@@ -89,6 +89,9 @@ func newPlanBackfillHandler(src SegmentSource, cfg PlanConfig) xrpcserver.Handle
 		if err != nil {
 			return nil, err
 		}
+		if plan.PlannedThroughSeq < plan.SealedTipSeq {
+			dst.PlanBackfillPaginated()
+		}
 		dst.PlanBackfillServed()
 		return out, nil
 	})

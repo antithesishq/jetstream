@@ -5,6 +5,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/bluesky-social/jetstream/internal/dst"
 	"github.com/bluesky-social/jetstream/segment"
 )
 
@@ -162,12 +163,17 @@ func (l *ReadableLog) advanceDurable(nextSeq uint64) {
 }
 
 func (l *ReadableLog) evictLocked() {
+	evictedAny := false
 	for len(l.entries) > 0 && l.baseSeq < l.durable && l.curBytes > l.maxBytes {
 		evicted := l.entries[0]
 		l.curBytes -= evicted.bytes
 		l.entries[0] = nil
 		l.entries = l.entries[1:]
 		l.baseSeq++
+		evictedAny = true
+	}
+	if evictedAny {
+		dst.ReadableLogEvicted()
 	}
 	if len(l.entries) == 0 {
 		l.baseSeq = l.tipSeq

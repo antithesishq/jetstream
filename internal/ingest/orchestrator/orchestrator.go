@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/bluesky-social/jetstream/internal/crashpoint"
+	"github.com/bluesky-social/jetstream/internal/dst"
 	"github.com/bluesky-social/jetstream/internal/ingest"
 	"github.com/bluesky-social/jetstream/internal/lifecycle"
 	"github.com/bluesky-social/jetstream/internal/obs"
@@ -94,6 +95,16 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 		}
 
 		o.logger.InfoContext(ctx, "starting", "phase", phase)
+
+		// DST coverage probes: a boot that lands past PhaseBootstrap is a
+		// crash-recovery resume (the fallthrough path below re-enters the
+		// same cases but does not re-read the durable phase).
+		switch phase {
+		case lifecycle.PhaseMerging:
+			dst.RecoveredIntoMergingPhase()
+		case lifecycle.PhaseSteadyState:
+			dst.RecoveredIntoSteadyStatePhase()
+		}
 
 		switch phase {
 		case lifecycle.PhaseBootstrap:

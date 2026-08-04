@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/bluesky-social/jetstream/internal/dst"
 	"github.com/bluesky-social/jetstream/internal/ingest"
 	"github.com/bluesky-social/jetstream/internal/store"
 	"github.com/cockroachdb/pebble"
@@ -304,6 +305,7 @@ func (r *retryRunner) processCandidate(ctx context.Context, cand retryCandidate)
 	r.cfg.Metrics.incRetryAttempts()
 	host, err := r.tryRepo(ctx, cand.DID)
 	if err == nil {
+		dst.BackfillRetrySucceeded()
 		r.cfg.Metrics.incRetrySucceeded()
 		return nil
 	}
