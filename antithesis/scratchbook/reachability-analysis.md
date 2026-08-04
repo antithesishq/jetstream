@@ -145,6 +145,32 @@ Model updates encoded in these hypotheses: process death is now inside
 the fault model via the supervisor; commands starting during bootstrap
 (the readyz gap) is what makes recovered-into-merging plausible.
 
+## Run 5 scorecard (cdd451f043f53746125e2b10e5058cf0-58-11, 60 min)
+
+**All 19 predicted flips flipped. Zero counterexamples. 22/22
+hypotheses correct** (19 flips, 2 stay-unreached, 1 uncertain landed
+rare-but-nonzero).
+
+- The kill command fired **4,055** times; the orchestrator resumed
+  from the merging phase **1,423** times and from steady state
+  **2,219** times — with "No unexpected container exits", "No
+  unexpected crashes", and every wire contract green throughout.
+  Thousands of SIGKILL crash-recovery cycles, no violation.
+- Retry succeeded 204, plan truncated 184, options_update 182, hello
+  121, prefix 85, oversize 82, ts-floor clamp 79, v1 zstd 71,
+  both-schemes 65, deflate 63, below-floor v1/v2 68/152, floor-carry
+  68, re-backfill 17, dict-404 357, unknown-segment-404 344.
+- Live reconnect: 5 — as modeled, kills make fresh connects rather
+  than in-process reconnects; the probe stays network-fault-timing
+  dependent and rare.
+
+**Final reachability state: 43 of 45 `Reachable` probes reached.** The
+two unreached have closed explanations: the adversarial-slow shed is
+structurally shadowed by the frame-write timeout (workload-notes.md),
+and merge discovery needs runtime account creation the simulator does
+not expose (merged sim+oracle workload territory). Both `Unreachable`
+probes stayed silent through ~3,600 crash-recovery cycles.
+
 ### Ranked follow-ups
 
 1. `anytime_kill` — unlocks both recovery arms, deterministic
