@@ -18,11 +18,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	neturl "net/url"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/antithesishq/antithesis-sdk-go/assert"
@@ -43,6 +45,8 @@ func main() {
 		runBackfill()
 	case "parallel_driver_egress":
 		runEgress()
+	case "anytime_kill_jetstream":
+		runKillJetstream()
 	default:
 		fmt.Fprintf(os.Stderr, "workload: unknown command %q; invoke via a test-command symlink\n", cmd)
 	}
@@ -86,7 +90,11 @@ type connectResult struct {
 // handshake is refused. status is 0 when no HTTP response arrived at
 // all (a transport-level fault).
 func dial(ctx context.Context, url string) connectResult {
-	conn, resp, err := websocket.Dial(ctx, url, nil)
+	return dialOpts(ctx, url, nil)
+}
+
+func dialOpts(ctx context.Context, url string, opts *websocket.DialOptions) connectResult {
+	conn, resp, err := websocket.Dial(ctx, url, opts)
 	res := connectResult{conn: conn, err: err}
 	if resp != nil {
 		res.status = resp.StatusCode
@@ -294,6 +302,18 @@ func runSubscribe() {
 		}
 	}
 
+	// v1 wire-compression draws. The v1 surface (custom zstd, RFC 7692
+	// deflate, and their mutual exclusion) is separate from v2's
+	// dictionary scheme.
+	v1Mode := "plain"
+	if !v2 {
+		v1Mode = pick([]string{"plain", "plain", "plain", "zstd", "deflate", "both"})
+	}
+
+	// Wire-option draws: hello gating and the filter surface.
+	requireHello := pick([]int{0, 0, 0, 1}) == 1
+	filterMode := pick([]string{"none", "none", "none", "exact", "prefix", "dids", "maxsize"})
+
 	c := pick(buildCursorMenu(tip, time.Now().UnixMicro()))
 	if c.deriveMidTS {
 		// Pick a seq inside the servable sealed window. Under a
@@ -314,21 +334,49 @@ func runSubscribe() {
 		}
 		c.param = fmt.Sprintf("%d", ts)
 	}
-	url := wsBase + endpoint
-	sep := "?"
+	q := neturl.Values{}
 	if c.param != "" {
-		url += sep + "cursor=" + c.param
-		sep = "&"
+		q.Set("cursor", c.param)
 	}
 	if dictID != 0 {
-		url += sep + fmt.Sprintf("zstdDictionary=%d", dictID)
+		q.Set("zstdDictionary", fmt.Sprintf("%d", dictID))
 	}
-	logf("subscribe: case=%s endpoint=%s zstd=%v bogus=%v url=%s", c.name, endpoint, dictBlob != nil, bogusDict, url)
+	if v1Mode == "zstd" || v1Mode == "both" {
+		q.Set("compress", "true")
+	}
+	if requireHello {
+		q.Set("requireHello", "true")
+	}
+	switch filterMode {
+	case "exact":
+		q["wantedCollections"] = []string{"app.bsky.feed.post", "app.bsky.feed.like"}
+	case "prefix":
+		q["wantedCollections"] = []string{"app.bsky.feed.*"}
+	case "dids":
+		if dids := probeDIDs(ctx, base); len(dids) > 0 {
+			q["wantedDids"] = dids[:1]
+		}
+	case "maxsize":
+		// Menu axis: sim commit frames run ~300-900 bytes encoded, so 1
+		// drops everything, 400 splits the population, 900 drops the tail.
+		q.Set("maxMessageSizeBytes", pick([]string{"1", "400", "900"}))
+	}
+	url := wsBase + endpoint
+	if enc := q.Encode(); enc != "" {
+		url += "?" + enc
+	}
+	logf("subscribe: case=%s endpoint=%s zstd=%v bogus=%v v1mode=%s filter=%s hello=%v url=%s",
+		c.name, endpoint, dictBlob != nil, bogusDict, v1Mode, filterMode, requireHello, url)
 
-	res := dial(ctx, url)
+	var dopts *websocket.DialOptions
+	if v1Mode == "deflate" || v1Mode == "both" {
+		dopts = &websocket.DialOptions{CompressionMode: websocket.CompressionNoContextTakeover}
+	}
+	res := dialOpts(ctx, url, dopts)
 	details := map[string]any{
 		"case": c.name, "endpoint": endpoint, "status": res.status,
 		"cursor": c.param, "body": res.body, "tip": tip,
+		"v1mode": v1Mode, "filter": filterMode, "hello": requireHello,
 	}
 
 	if res.err != nil && res.status == 0 {
@@ -347,6 +395,13 @@ func runSubscribe() {
 	if c.malformed {
 		assert.Always(res.status == http.StatusBadRequest,
 			"a negative or non-numeric cursor is refused with HTTP 400", details)
+		return
+	}
+	if v1Mode == "both" {
+		// Custom zstd + a permessage-deflate offer would double-compress;
+		// the server must refuse the combination outright.
+		assert.Always(res.status == http.StatusBadRequest,
+			"offering both v1 compression schemes is refused with HTTP 400", details)
 		return
 	}
 	if c.timestamp {
@@ -375,6 +430,21 @@ func runSubscribe() {
 	defer res.conn.Close(websocket.StatusNormalClosure, "done")
 	res.conn.SetReadLimit(1 << 24)
 
+	// requireHello blocks delivery until an options_update arrives, so a
+	// hello connect must always send one; other connects sometimes send
+	// one mid-stream to exercise the filter swap.
+	if requireHello || pick([]int{0, 0, 0, 1}) == 1 {
+		payload := pick([]string{
+			`{"type":"options_update","payload":{"wantedCollections":["app.bsky.feed.post","app.bsky.graph.*"]}}`,
+			`{"type":"options_update","payload":{}}`,
+			`{"type":"options_update","payload":{"maxMessageSizeBytes":700}}`,
+		})
+		if werr := res.conn.Write(ctx, websocket.MessageText, []byte(payload)); werr != nil {
+			logf("subscribe: options_update write failed (transient): %v", werr)
+			return
+		}
+	}
+
 	var decoder *zstd.Decoder
 	if dictBlob != nil {
 		var derr error
@@ -398,6 +468,13 @@ func runSubscribe() {
 		}
 		payload := data
 		if typ == websocket.MessageBinary {
+			if !v2 && v1Mode == "zstd" {
+				// v1 custom-zstd frames: the v1 dictionary is embedded
+				// server-side and not fetchable over the wire, so drain
+				// without decoding. Negotiation coverage is the point.
+				got++
+				continue
+			}
 			if decoder == nil {
 				assert.Unreachable(
 					"a v2 subscriber received a binary frame it did not negotiate", details)
@@ -654,4 +731,67 @@ func runEgress() {
 	if dresp.StatusCode == http.StatusPartialContent {
 		assert.Reachable("egress driver downloaded a segment byte range", nil)
 	}
+
+	// Negative-path probes: an unadvertised segment name and a
+	// mismatched dictionary id must both be refused.
+	if pick([]bool{true, false}) {
+		if nresp, nerr := http.Get(base + "/xrpc/network.bsky.jetstream.getSegment?name=seg_4294967295.jss"); nerr == nil {
+			_, _ = io.Copy(io.Discard, nresp.Body)
+			_ = nresp.Body.Close()
+			assert.Always(nresp.StatusCode != http.StatusOK,
+				"an unadvertised segment name is never served", map[string]any{"status": nresp.StatusCode})
+		}
+	}
+	if pick([]bool{true, false}) {
+		if nresp, nerr := http.Get(base + "/xrpc/network.bsky.jetstream.getZstdDictionary?id=999999999"); nerr == nil {
+			_, _ = io.Copy(io.Discard, nresp.Body)
+			_ = nresp.Body.Close()
+			assert.Always(nresp.StatusCode != http.StatusOK,
+				"a mismatched dictionary id is never served", map[string]any{"status": nresp.StatusCode})
+		}
+	}
+}
+
+// ── DIY node fault ────────────────────────────────────────────────────
+
+// runKillJetstream is the anytime_ DIY node fault. It ships in the
+// jetstream container's test template (the supervised entrypoint
+// restarts the process, so the container survives) and signals the
+// jetstream process directly: mostly SIGKILL for the crash-recovery
+// arms, sometimes SIGTERM for the graceful-shutdown surface.
+func runKillJetstream() {
+	pids := findByComm("jetstream")
+	if len(pids) == 0 {
+		logf("kill: no jetstream process in this container; nothing to do")
+		return
+	}
+	sig, name := syscall.SIGKILL, "SIGKILL"
+	if pick([]int{0, 0, 0, 1}) == 1 {
+		sig, name = syscall.SIGTERM, "SIGTERM"
+	}
+	for _, pid := range pids {
+		if err := syscall.Kill(pid, sig); err != nil {
+			logf("kill: %s pid %d failed: %v", name, pid, err)
+		}
+	}
+	logf("kill: sent %s to jetstream pid(s) %v", name, pids)
+	assert.Reachable("the kill command signalled the jetstream process",
+		map[string]any{"signal": name})
+}
+
+// findByComm returns the PIDs whose /proc comm equals name exactly.
+func findByComm(name string) []int {
+	matches, _ := filepath.Glob("/proc/[0-9]*/comm")
+	var pids []int
+	for _, m := range matches {
+		b, err := os.ReadFile(m)
+		if err != nil || strings.TrimSpace(string(b)) != name {
+			continue
+		}
+		var pid int
+		if _, err := fmt.Sscanf(m, "/proc/%d/comm", &pid); err == nil {
+			pids = append(pids, pid)
+		}
+	}
+	return pids
 }

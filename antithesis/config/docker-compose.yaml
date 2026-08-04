@@ -60,9 +60,11 @@ services:
     build:
       context: ../..
       dockerfile: antithesis/Dockerfile
-      target: runtime
-    image: jetstream-antithesis:latest
-    command: ["jetstream", "serve"]
+      target: server
+    image: jetstream-server:latest
+    # Supervised: anytime_kill_jetstream signals the process and the
+    # supervisor restarts it (DIY node fault; no restart: policy).
+    command: ["jetstream-supervise"]
     depends_on:
       simulator:
         condition: service_healthy
@@ -81,7 +83,14 @@ services:
       # JETSTREAM_CURSOR_LOOKBACK=45s with ~20s compaction, which makes
       # the below-floor cursor cases reachable. Do not go below ~30s or
       # honest reconnects trip the slow-handoff detector.
-      # JETSTREAM_CURSOR_LOOKBACK: 45s
+      JETSTREAM_CURSOR_LOOKBACK: 45s
+      # The shipped 4h retry interval never fires inside a run; a small
+      # interval makes the failed-repo retry pipeline's success arm
+      # reachable (reachability-analysis.md).
+      JETSTREAM_FAILED_REPO_RETRY_INTERVAL: 45s
+      # Plan entries are work units (segments/block-ranges), not events;
+      # a low cap forces planBackfill pagination at harness scale.
+      JETSTREAM_PLAN_MAX_ENTRIES: "8"
       # A short slow-window makes the adversarial-slow shed reachable
       # inside a 15-minute run (default 60s; the detector's 100k-event
       # lag threshold has no knob and stays at its default).

@@ -115,6 +115,36 @@ the way to make it deterministic.
   (Profile A), shed 0 (frame-write-timeout shadowing).
 - Both `Unreachable`s stayed unreached; unknown-segment 404 stayed 0.
 
+## Run 5 hypotheses (written before launch)
+
+Changes under test: `anytime_kill_jetstream` (supervised jetstream
+entrypoint; SIGKILL 75% / SIGTERM 25%), `JETSTREAM_FAILED_REPO_RETRY_INTERVAL=45s`,
+`JETSTREAM_PLAN_MAX_ENTRIES=8`, Profile B (45s lookback), and subscribe
+driver draws for requireHello, options_update, wantedCollections
+(exact + prefix), wantedDids, maxMessageSizeBytes, v1 custom-zstd,
+v1 deflate offer, v1 both-schemes, plus egress 404 draws.
+
+Expected to flip to reached (19): recovered-into-steady (kills land in
+steady state), recovered-into-merging (kills can land during the
+readyz-to-steady bootstrap window), retry succeeded, plan paginated
+(cap 8 < sealed count under B), options_update, hello gate, oversize
+drop, prefix match, v1 zstd opt-in, v1 both-schemes 400, v1 deflate,
+wrong-id dictionary 404, unknown-segment 404, below-floor v1 clamp,
+below-floor v2 reject, timestamp floor clamp, re-backfill cycle,
+floor-carry contract, kill-command marker.
+
+Expected still unreached: shed (structural; and Profile B bounds lag
+below the 100k threshold anyway), merge discovery (sim cannot create
+accounts at runtime), both Unreachables.
+
+Uncertain: live reconnect — a kill produces a FRESH process connect,
+not an in-process atmos reconnect, so kills do not directly reach the
+OnReconnect callback; it stays dependent on network-fault timing.
+
+Model updates encoded in these hypotheses: process death is now inside
+the fault model via the supervisor; commands starting during bootstrap
+(the readyz gap) is what makes recovered-into-merging plausible.
+
 ### Ranked follow-ups
 
 1. `anytime_kill` — unlocks both recovery arms, deterministic

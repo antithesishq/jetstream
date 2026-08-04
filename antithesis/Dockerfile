@@ -70,6 +70,19 @@ EXPOSE 8080 6060 7777
 # (`jetstream serve` or `simulator serve`).
 
 # ──────────────────────────────────────────────────────────────────────
+# The jetstream service image: runtime plus the supervised entrypoint
+# and the DIY node-fault command. The kill command runs IN this
+# container (test commands execute in their source container), and the
+# supervisor restarts the killed process so the container survives.
+# The simulator keeps the bare runtime stage and carries no template.
+FROM runtime AS server
+
+COPY antithesis/server/jetstream-supervise.sh /usr/local/bin/jetstream-supervise
+COPY --from=build /out/jetstream-workload /opt/antithesis/test/v1/main/helper_workload
+RUN chmod +x /usr/local/bin/jetstream-supervise && \
+    ln -s helper_workload /opt/antithesis/test/v1/main/anytime_kill_jetstream
+
+# ──────────────────────────────────────────────────────────────────────
 FROM debian:stable-slim AS workload
 
 ENV NO_COLOR=1
