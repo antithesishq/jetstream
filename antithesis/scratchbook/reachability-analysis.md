@@ -73,6 +73,57 @@ getSegment unknown-name 404 — segment names persist across compaction
 rewrites, so only an odd fault-timing window (a plan or listing
 referencing a segment the manifest no longer publishes) reaches it.
 
-## Scorecard (fill in after the run)
+## Scorecard (run c369b077095e8e43117f15e94895b4ed-58-11, 60 min, ~177 timelines)
 
-TBD.
+Zero counterexamples anywhere. 30 of 47 probes reached, 17 unreached.
+Hypotheses: 38 correct, 8 wrong, 1 flaky. Every miss taught something.
+
+### Wrong in the good direction — reached though predicted unreached
+
+| Probe | Count | Why the hypothesis was wrong |
+|---|---|---|
+| DID filter dropped an event | 74 | The thick client carries its `WithDIDs` filter onto the live wire at cutover. The backfill driver covers the wire-filter surface for free. |
+| collection filter dropped a commit | 48 | Same mechanism, `WithCollections`. |
+| async-resync #sync on the live path | 54 | The sim DOES produce resyncs — not from TrafficMix but (most plausibly) from the bootstrap-live consumer connecting below the firehose ring floor after a long merge, which forces relay-side resync. |
+| stale-ordered async resync dropped | 48 | Follows from the above — and this is the #262-adjacent ordering guard firing routinely. Deep state, reached for free. |
+| #sync skipped on the v1 wire | 21 | Archived resyncs replay past v1 subscribers. |
+| XRPC refused, archive not ready | 150 | No restart needed: the workload entrypoint gates setup_complete on `/readyz` (listeners bound), which passes DURING bootstrap — the archive-readiness gate is a different, later condition. Early driver invocations hit the 503 window. Accidental but useful coverage. |
+
+### Wrong in the bad direction — unreached though predicted reached
+
+| Probe | Why |
+|---|---|
+| planBackfill truncated a plan | Hypothesis conflated events with plan ENTRIES (work units: segments/block-ranges). ~10 segments never approach MaxEntries=100k. Reaching truncation needs `JETSTREAM_PLAN_MAX_ENTRIES` lowered (knob exists) — config gap. |
+| failed-repo retry succeeded | `DefaultFailedRepoRetryInterval = 4h`: the retry scanner never runs inside a 60-minute timeline, despite 67 recorded failures. Same class as the compaction-interval day-1 blocker. Set `JETSTREAM_FAILED_REPO_RETRY_INTERVAL` small (30–60s) in the harness. |
+
+### Flaky
+
+Live firehose reconnect: 0 in this 60m run, 38 in 15m run 2, 0 in runs
+1/3. Purely fault-timing-dependent; the DIY `anytime_kill` command is
+the way to make it deterministic.
+
+### Correct and confirming the known gaps
+
+- Workload gaps (unused wire features): options_update, requireHello,
+  oversize cap, v1 custom-zstd, v1 both-schemes 400, wrong-id
+  dictionary 404, prefix collection patterns — all 0.
+- Fault-model gap: both crash-recovery arms 0 (no process kill exists).
+- Sim gap: merge discovery 0 (no accounts created at runtime).
+- Client-lib default: v1 deflate 0 (coder/websocket zero-value
+  CompressionMode disables the offer).
+- Profile/structural: below-floor probes and timestamp floor clamp 0
+  (Profile A), shed 0 (frame-write-timeout shadowing).
+- Both `Unreachable`s stayed unreached; unknown-segment 404 stayed 0.
+
+### Ranked follow-ups
+
+1. `anytime_kill` — unlocks both recovery arms, deterministic
+   reconnects, and the durability property family.
+2. Harness config: small `JETSTREAM_FAILED_REPO_RETRY_INTERVAL` and a
+   low `JETSTREAM_PLAN_MAX_ENTRIES` profile.
+3. Subscribe-driver additions: options_update/requireHello draws,
+   maxMessageSizeBytes menu, prefix collection patterns, v1
+   compression draws (zstd opt-in, deflate offer, both-schemes probe),
+   wrong-id dictionary fetch.
+4. Sim capability: runtime account creation (merge discovery) stays
+   with the merged sim+oracle workload.
