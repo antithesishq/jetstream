@@ -24,6 +24,26 @@ crash-recovery cycles routine, two starter properties partially
 implemented, two probes unreached with closed explanations (shed
 shadowing; simulator account creation).
 
+## Execution model (multi-agent)
+
+Each stage runs as one orchestrated workflow, one stage per prompt:
+
+1. **Scout** — readers over the evidence files and code paths, returning
+   structured findings, not file dumps.
+2. **Implement** — parallel agents in isolated worktrees, one per
+   component.
+3. **Adversarial review** — fresh-context reviewers try to REFUTE the
+   new assertions (false-positive hunting) before any run is spent; a
+   gate hour is expensive, a reviewer is cheap.
+4. **Converge + validate** — merge, build, test, `snouty validate`.
+5. **Gate** — the orchestrator (never a subagent) writes the hypothesis
+   table and launches the single serial Antithesis run.
+6. **Triage** — after completion, fan out one agent per finding with
+   its moment; write the scorecard and gate verdict back here.
+
+Subagents never launch Antithesis runs. Sessions may be cleared
+between stages: this file plus the stage scorecards carry all state.
+
 ## Stage 1 — Quiet periods, kill ledger, first P0 durability property
 
 **Build**
