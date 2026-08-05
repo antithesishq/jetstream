@@ -71,16 +71,22 @@ EXPOSE 8080 6060 7777
 
 # ──────────────────────────────────────────────────────────────────────
 # The jetstream service image: runtime plus the supervised entrypoint
-# and the DIY node-fault command. The kill command runs IN this
-# container (test commands execute in their source container), and the
-# supervisor restarts the killed process so the container survives.
-# The simulator keeps the bare runtime stage and carries no template.
+# and the in-container anytime_ commands. The kill and quiet-durability
+# commands run IN this container (test commands execute in their source
+# container): that keeps their coordination — the quiet-until marker
+# that suppresses kills and the kill ledger — on the same-container
+# filesystem under /var/antithesis-harness, avoiding a shared volume
+# that would couple fault domains. The supervisor restarts the killed
+# process so the container survives. The simulator keeps the bare
+# runtime stage and carries no template.
 FROM runtime AS server
 
 COPY antithesis/server/jetstream-supervise.sh /usr/local/bin/jetstream-supervise
 COPY --from=build /out/jetstream-workload /opt/antithesis/test/v1/main/helper_workload
 RUN chmod +x /usr/local/bin/jetstream-supervise && \
-    ln -s helper_workload /opt/antithesis/test/v1/main/anytime_kill_jetstream
+    mkdir -p /var/antithesis-harness && \
+    ln -s helper_workload /opt/antithesis/test/v1/main/anytime_kill_jetstream && \
+    ln -s helper_workload /opt/antithesis/test/v1/main/anytime_quiet_durability_check
 
 # ──────────────────────────────────────────────────────────────────────
 FROM debian:stable-slim AS workload

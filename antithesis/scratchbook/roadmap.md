@@ -32,9 +32,12 @@ Each stage runs as one orchestrated workflow, one stage per prompt:
    structured findings, not file dumps.
 2. **Implement** — parallel agents in isolated worktrees, one per
    component.
-3. **Adversarial review** — fresh-context reviewers try to REFUTE the
-   new assertions (false-positive hunting) before any run is spent; a
-   gate hour is expensive, a reviewer is cheap.
+3. **Adversarial review** — two fresh-context reviewers with distinct
+   lenses (A: spec fidelity + real invariants; B: reachability +
+   false-positive hunting under faults), both ALSO doing general code
+   review (bugs, error handling, convention adherence). Review happens
+   before any run is spent; a gate hour is expensive, a reviewer is
+   cheap.
 4. **Converge + validate** — merge, build, test, `snouty validate`.
 5. **Gate** — the orchestrator (never a subagent) writes the hypothesis
    table and launches the single serial Antithesis run.
@@ -62,10 +65,14 @@ between stages: this file plus the stage scorecards carry all state.
   advertised checksum/size.
 
 **Gate run (60 min)**
-- Pass: quiet-window probe reached; the kill ledger recorded at least
-  one kill; the two new Always properties evaluated at least once with
-  no counterexamples (or every counterexample triages to a real
-  finding); baseline holds.
+- Pass: probe "workload requested a fault-quiet period" reached; probe
+  "the kill ledger recorded a signal" reached; the two new Always
+  properties — "getSegment serves every listed segment without server
+  error" and "an advertised segment downloads with its advertised size
+  and checksum" — each evaluated at least once with no counterexamples
+  (or every counterexample triages to a real finding); the Unreachable
+  "an advertised segment disappeared from the segment listing" stays
+  unreached; baseline holds.
 - Fail action: false positives mean the retry/quiet discipline is
   wrong — fix the workload, not the property, and re-gate.
 
@@ -139,6 +146,18 @@ gate)
 - `witnessed-at-monotonic-under-concurrent-ingest` (Q10): SUT-side
   ratchet check in `appendLocked` via `internal/dst`; needs zero
   faults; expected RED.
+- Deferred here from stage 1 review (deliberate, 2026-08-05): the
+  durability evidence file's mandatory
+  `Sometimes("a restart observed segment data behind the last
+  pre-crash flush")` — it needs pre-kill state capture that this
+  stage's seq→hash machinery builds anyway. Until it lands, a green
+  stage-1 durability Always does not prove kills sample the
+  fsync boundary.
+- Also from stage 1 review: the kill ledger records ATTEMPTED signals
+  (written before signaling), and a thread-pause fault can widen the
+  marker-check→signal race so a kill lands inside a quiet window.
+  `no-unexplained-daemon-exit` must treat ledger lines as attempted
+  and tolerate that race.
 
 **Gate run (60 min)**
 - Pass: both properties red with counterexamples that reproduce the

@@ -20,6 +20,7 @@ import (
 	"net/http"
 	neturl "net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -34,6 +35,7 @@ import (
 
 	jetstream "github.com/bluesky-social/jetstream"
 	"github.com/bluesky-social/jetstream/internal/zstddict"
+	"github.com/bluesky-social/jetstream/segment"
 )
 
 func main() {
@@ -47,6 +49,8 @@ func main() {
 		runEgress()
 	case "anytime_kill_jetstream":
 		runKillJetstream()
+	case "anytime_quiet_durability_check":
+		runQuietDurabilityCheck()
 	default:
 		fmt.Fprintf(os.Stderr, "workload: unknown command %q; invoke via a test-command symlink\n", cmd)
 	}
@@ -722,9 +726,22 @@ func runEgress() {
 		logf("egress: getSegment failed (transient): %v", err)
 		return
 	}
-	n, _ := io.Copy(io.Discard, dresp.Body)
+	var n int64
+	var bodyHead string
+	if dresp.StatusCode == http.StatusOK || dresp.StatusCode == http.StatusPartialContent {
+		n, _ = io.Copy(io.Discard, dresp.Body)
+	} else {
+		b, _ := io.ReadAll(io.LimitReader(dresp.Body, 4096))
+		bodyHead = string(b)
+	}
 	_ = dresp.Body.Close()
 	logf("egress: getSegment name=%s ranged=%v status=%d bytes=%d", name, ranged, dresp.StatusCode, n)
+	// The listed→served status contract, judged from the thin-client
+	// vantage this property is specified for: fault-exposed, where the
+	// rename→refresh and restart windows are actually sampled (the
+	// quiet durability check samples the same contract only inside its
+	// fault-quiet span).
+	checkSegmentServable(ctx, base, name, dresp.StatusCode, bodyHead, nil)
 	if dresp.StatusCode == http.StatusOK && !ranged {
 		assert.Reachable("egress driver downloaded a whole segment", nil)
 	}
@@ -752,6 +769,110 @@ func runEgress() {
 	}
 }
 
+// ── quiet windows and the kill ledger ─────────────────────────────────
+
+// Same-container coordination files for the anytime_ commands that run
+// inside the jetstream container. A marker file (rather than a shared
+// volume) keeps the fault domains decoupled: only commands in this
+// container read or write it.
+const (
+	harnessDir     = "/var/antithesis-harness"
+	quietUntilPath = harnessDir + "/quiet-until"
+	killLedgerPath = harnessDir + "/kill-ledger.jsonl"
+)
+
+// requestQuietWindow asks the Antithesis platform to pause fault
+// injection for the given number of seconds by exec'ing the binary
+// named in ANTITHESIS_STOP_FAULTS with the duration as its argument.
+// requested reports that the platform granted the window — the only
+// case in which the fault-quiet probe may fire. proceed reports
+// whether the caller may verify at all: false only when the platform
+// was asked and refused, because verifying unprotected is exactly the
+// false-positive source the quiet window exists to remove. Outside
+// Antithesis the variable is unset: no platform faults exist, so
+// verification proceeds without a request.
+func requestQuietWindow(ctx context.Context, seconds int64) (requested, proceed bool) {
+	bin := os.Getenv("ANTITHESIS_STOP_FAULTS")
+	if bin == "" {
+		logf("quiet: ANTITHESIS_STOP_FAULTS unset (local run); continuing without a platform quiet window")
+		return false, true
+	}
+	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(cctx, bin, strconv.FormatInt(seconds, 10)).CombinedOutput()
+	if err != nil {
+		logf("quiet: %s %d failed: %v output=%q", bin, seconds, err, string(out))
+		return false, false
+	}
+	logf("quiet: platform faults paused for %ds", seconds)
+	return true, true
+}
+
+// writeQuietMarker atomically publishes the kill-suppression marker
+// (temp file + rename in the same directory), so a concurrent
+// anytime_kill_jetstream never reads a partially written value.
+func writeQuietMarker(untilUnix int64) error {
+	if err := os.MkdirAll(harnessDir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(harnessDir, "quiet-until-*")
+	if err != nil {
+		return err
+	}
+	if _, werr := fmt.Fprintf(tmp, "%d", untilUnix); werr != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmp.Name())
+		return werr
+	}
+	if cerr := tmp.Close(); cerr != nil {
+		_ = os.Remove(tmp.Name())
+		return cerr
+	}
+	return os.Rename(tmp.Name(), quietUntilPath)
+}
+
+// quietUntilUnix reads the quiet-until marker. Returns 0 when the
+// marker is absent or unparseable (no quiet window in effect).
+func quietUntilUnix() int64 {
+	b, err := os.ReadFile(quietUntilPath)
+	if err != nil {
+		return 0
+	}
+	n, err := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64)
+	if err != nil {
+		return 0
+	}
+	return n
+}
+
+// killRecord is one line of the kill ledger: ground truth for restart
+// accounting (every supervisor restart should trace back to a line
+// here or to a platform fault). Each line records an ATTEMPTED signal
+// and is appended before the signal is sent, so the ledger write
+// always precedes the restart it explains.
+type killRecord struct {
+	UnixTS int64  `json:"unix_ts"`
+	Signal string `json:"signal"`
+	PIDs   []int  `json:"pids"`
+}
+
+func appendKillLedger(rec killRecord) error {
+	if err := os.MkdirAll(harnessDir, 0o755); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(killLedgerPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	line, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(append(line, '\n'))
+	return err
+}
+
 // ── DIY node fault ────────────────────────────────────────────────────
 
 // runKillJetstream is the anytime_ DIY node fault. It ships in the
@@ -760,6 +881,14 @@ func runEgress() {
 // jetstream process directly: mostly SIGKILL for the crash-recovery
 // arms, sometimes SIGTERM for the graceful-shutdown surface.
 func runKillJetstream() {
+	// Quiet-window suppression (correction C5): the durability check
+	// pauses platform faults, but this command is not a platform fault —
+	// without this check a self-inflicted restart inside the window
+	// would break "a restart in the window is self-inflicted".
+	if until := quietUntilUnix(); until > time.Now().Unix() {
+		logf("kill suppressed by quiet window (until unix %d)", until)
+		return
+	}
 	pids := findByComm("jetstream")
 	if len(pids) == 0 {
 		logf("kill: no jetstream process in this container; nothing to do")
@@ -769,14 +898,28 @@ func runKillJetstream() {
 	if pick([]int{0, 0, 0, 1}) == 1 {
 		sig, name = syscall.SIGTERM, "SIGTERM"
 	}
+	// Ledger before signal (attempted semantics, see killRecord): a
+	// restart must never precede its ledger line. An attempted line
+	// whose signals all fail is possible and harmless; a restart with
+	// no line is what the ledger exists to rule out.
+	ledgerErr := appendKillLedger(killRecord{UnixTS: time.Now().Unix(), Signal: name, PIDs: pids})
+	if ledgerErr != nil {
+		logf("kill: ledger append failed: %v", ledgerErr)
+	}
+	signalled := false
 	for _, pid := range pids {
 		if err := syscall.Kill(pid, sig); err != nil {
 			logf("kill: %s pid %d failed: %v", name, pid, err)
+		} else {
+			signalled = true
 		}
 	}
 	logf("kill: sent %s to jetstream pid(s) %v", name, pids)
 	assert.Reachable("the kill command signalled the jetstream process",
 		map[string]any{"signal": name})
+	if ledgerErr == nil && signalled {
+		assert.Reachable("the kill ledger recorded a signal", nil)
+	}
 }
 
 // findByComm returns the PIDs whose /proc comm equals name exactly.
@@ -794,4 +937,542 @@ func findByComm(name string) []int {
 		}
 	}
 	return pids
+}
+
+// ── quiet-window durability check ─────────────────────────────────────
+
+// runQuietDurabilityCheck implements the client-observable clause of
+// durable-metadata-never-ahead-of-segment-data plus the byte-level
+// form of advertised-segment-always-servable: inside a fault-quiet
+// window, every advertised segment must download with an advertised
+// size and checksum. It runs inside the jetstream container (same
+// template as anytime_kill_jetstream) so kill suppression is a
+// same-container marker file, and it talks to the server over
+// localhost.
+//
+// Protection arithmetic: a first marker covers the readiness wait, so
+// self-inflicted kills are suppressed while a restart in progress is
+// waited out; the platform quiet window is requested only AFTER the
+// server is steady, sized to the verification budget, and the marker
+// is refreshed to the same span — so the whole download-and-compare
+// phase runs fault-quiet, and the loop stops issuing downloads once
+// the protected span ends.
+//
+// Retry discipline (advertised-segment-always-servable evidence file):
+// compaction rewrites a segment in place — same name, new bytes, new
+// checksum — and compaction is NOT paused by a quiet window. Worse,
+// the manifest refresh runs only after a whole rewrite chunk
+// finishes, so served bytes can legitimately be one generation ahead
+// of the listing for a stretch. A download is therefore accepted when
+// it matches ANY advertisement observed for the segment during the
+// check (pre-download, any retry re-listing, or the final settle
+// re-listing), and a byte-level violation is asserted only when the
+// mismatch is stable across spaced attempts and matches none of them.
+const (
+	localAPIBase   = "http://localhost:8080"
+	localDebugBase = "http://localhost:6060"
+
+	// readySpanSeconds bounds the readiness wait; the first
+	// kill-suppression marker covers exactly this span (plus slack).
+	readySpanSeconds = 60
+	// verifySpanSeconds is the verification budget: the platform quiet
+	// window is requested for this span once the server is steady, and
+	// the refreshed marker covers the same span.
+	verifySpanSeconds = 90
+	// quietSlackSeconds pads the marker beyond each protected span so
+	// marker expiry never races the work it protects.
+	quietSlackSeconds = 15
+)
+
+// advertisedSegment is the subset of a listSegments entry the check
+// compares against downloaded bytes.
+type advertisedSegment struct {
+	Name      string `json:"name"`
+	SizeBytes int64  `json:"sizeBytes"`
+	Checksum  string `json:"checksum"`
+}
+
+func runQuietDurabilityCheck() {
+	// (a) Same-container marker first, sized for the readiness wait, so
+	// anytime_kill_jetstream is suppressed from the very start.
+	if err := writeQuietMarker(time.Now().Unix() + readySpanSeconds + quietSlackSeconds); err != nil {
+		logf("durability: write quiet marker failed (kill suppression unavailable): %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(),
+		(readySpanSeconds+verifySpanSeconds+15)*time.Second)
+	defer cancel()
+
+	// (b) Bounded readiness wait, tolerating a restart in progress: the
+	// check may start right after a kill, so the supervisor could
+	// still be bringing the process back up.
+	readyCtx, readyCancel := context.WithTimeout(ctx, readySpanSeconds*time.Second)
+	steady := waitServerSteady(readyCtx)
+	readyCancel()
+	if !steady {
+		logf("durability: server not steady within budget (transient); exiting")
+		return
+	}
+
+	// (c) Platform quiet window sized to the verification budget,
+	// requested only now so none of it is spent waiting on readiness;
+	// the marker is refreshed to cover the same span. protectedUntil is
+	// stamped BEFORE the exec: if the platform counts the window from
+	// command receipt, a slow exec must shrink our protected span, not
+	// extend it past the real window.
+	protectedUntil := time.Now().Add(verifySpanSeconds * time.Second)
+	requested, proceed := requestQuietWindow(ctx, verifySpanSeconds)
+	if requested {
+		assert.Reachable("workload requested a fault-quiet period", nil)
+	}
+	if !proceed {
+		logf("durability: platform quiet window unavailable; aborting (verifying under faults risks false positives)")
+		return
+	}
+	if err := writeQuietMarker(protectedUntil.Unix() + quietSlackSeconds); err != nil {
+		logf("durability: refresh quiet marker failed (kill suppression unavailable): %v", err)
+	}
+
+	var segs []advertisedSegment
+	var listErr error
+	for range 5 {
+		segs, listErr = listAdvertisedSegments(ctx, localAPIBase)
+		if listErr == nil {
+			break
+		}
+		logf("durability: listSegments failed (transient): %v", listErr)
+		if !sleepCtx(ctx, 2*time.Second) {
+			return
+		}
+	}
+	if listErr != nil {
+		logf("durability: listSegments never answered (transient); exiting")
+		return
+	}
+	if len(segs) == 0 {
+		logf("durability: no sealed segments advertised; nothing to verify")
+		return
+	}
+
+	verified := 0
+	for i, s := range segs {
+		if !time.Now().Before(protectedUntil) {
+			logf("durability: protected span ended; leaving %d of %d segments unchecked", len(segs)-i, len(segs))
+			return
+		}
+		outcome, details := verifySegment(ctx, protectedUntil, s)
+		if outcome == verifyOK || outcome == verifyViolation {
+			assert.Always(outcome == verifyOK,
+				"an advertised segment downloads with its advertised size and checksum", details)
+		}
+		switch outcome {
+		case verifyOK:
+			assert.Reachable("the durability check verified an advertised segment", nil)
+			verified++
+		case verifyViolation:
+			logf("durability: stable byte-level violation on %s: %v", s.Name, details)
+		case verifyServeFailed:
+			// checkSegmentServable already asserted (server error or a
+			// vanished listing entry); move on to the next segment.
+			logf("durability: serve-level failure on %s: %v", s.Name, details)
+		case verifyTransient:
+			logf("durability: transient budget exhausted on %s; aborting remaining checks: %v", s.Name, details)
+			return
+		}
+	}
+	logf("durability: verified %d/%d advertised segments", verified, len(segs))
+}
+
+// waitServerSteady polls until the debug listener answers /readyz and
+// the orchestrator reports the steady-state phase (3) on /metrics.
+func waitServerSteady(ctx context.Context) bool {
+	for {
+		if httpGetOK(ctx, localDebugBase+"/readyz") && metricsPhaseSteady(ctx) {
+			return true
+		}
+		if !sleepCtx(ctx, 2*time.Second) {
+			return false
+		}
+	}
+}
+
+func httpGetOK(ctx context.Context, url string) bool {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return false
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return false
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+	_ = resp.Body.Close()
+	return resp.StatusCode == http.StatusOK
+}
+
+// metricsPhaseSteady reports whether jetstream_orchestrator_phase is 3
+// (steady state) on the debug /metrics listener.
+func metricsPhaseSteady(ctx context.Context) bool {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, localDebugBase+"/metrics", nil)
+	if err != nil {
+		return false
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return false
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<22))
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false
+	}
+	for line := range strings.Lines(string(body)) {
+		rest, ok := strings.CutPrefix(line, "jetstream_orchestrator_phase ")
+		if !ok {
+			continue
+		}
+		v, perr := strconv.ParseFloat(strings.TrimSpace(rest), 64)
+		return perr == nil && v == 3
+	}
+	return false
+}
+
+// listAdvertisedSegments pages through listSegments and returns every
+// advertised sealed segment. The page cap guards against a server bug
+// that fails to advance the cursor; harness archives are a handful of
+// segments.
+func listAdvertisedSegments(ctx context.Context, base string) ([]advertisedSegment, error) {
+	var out []advertisedSegment
+	cursor := ""
+	for range 100 {
+		url := base + "/xrpc/network.bsky.jetstream.listSegments?limit=1000"
+		if cursor != "" {
+			url += "&cursor=" + neturl.QueryEscape(cursor)
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if err != nil {
+			return nil, err
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		body, rerr := io.ReadAll(io.LimitReader(resp.Body, 1<<24))
+		_ = resp.Body.Close()
+		if rerr != nil {
+			return nil, rerr
+		}
+		if resp.StatusCode != http.StatusOK {
+			return nil, fmt.Errorf("listSegments status %d: %s", resp.StatusCode, body)
+		}
+		var page struct {
+			Segments []advertisedSegment `json:"segments"`
+			Cursor   string              `json:"cursor"`
+		}
+		if uerr := json.Unmarshal(body, &page); uerr != nil {
+			return nil, uerr
+		}
+		out = append(out, page.Segments...)
+		if page.Cursor == "" {
+			return out, nil
+		}
+		cursor = page.Cursor
+	}
+	return nil, fmt.Errorf("listSegments paging did not terminate within 100 pages")
+}
+
+// lookupAdvertised re-fetches the listing and returns the current
+// advertisement for name, or nil when the name is no longer listed.
+func lookupAdvertised(ctx context.Context, base, name string) (*advertisedSegment, error) {
+	segs, err := listAdvertisedSegments(ctx, base)
+	if err != nil {
+		return nil, err
+	}
+	for i := range segs {
+		if segs[i].Name == name {
+			return &segs[i], nil
+		}
+	}
+	return nil, nil
+}
+
+// ── shared getSegment status contract ─────────────────────────────────
+
+type serveOutcome int
+
+const (
+	serveOK serveOutcome = iota
+	serveTransient
+	serveFailed
+)
+
+// checkSegmentServable classifies one getSegment response for a name
+// taken from a listSegments listing, and owns the status-level
+// assertions of advertised-segment-always-servable. Shared by the
+// egress driver (thin-client vantage, fault-exposed — the property's
+// natural home) and the quiet durability check (in-container vantage,
+// narrow fault-quiet sample). Classification per the evidence file's
+// settled answers:
+//
+//   - 200/206/416: the contract held.
+//   - transport error / no HTTP status: transient, not a server
+//     observation; no assert.
+//   - the typed readiness 503 ("service not ready" message): transient
+//     — the gate is evaluated per request, so a restart landing
+//     between listing and download legitimately produces it.
+//   - 500, or any other 5xx including an untyped 503: a violation
+//     immediately, no retry — getsegment.go classifies its own 500s
+//     as "a real inconsistency", so retrying would bury the
+//     observation.
+//   - 404: re-fetch the listing once; still advertised → violation;
+//     no longer advertised → a forbidden retirement (no code path
+//     retires a primary segment index).
+func checkSegmentServable(ctx context.Context, base, name string, status int, bodyHead string, connErr error) serveOutcome {
+	details := map[string]any{"name": name, "status": status, "body": bodyHead}
+	outcome := serveTransient
+	observed := false
+	switch {
+	case connErr != nil || status == 0:
+		// Transport-level failure: nothing served, nothing to judge.
+	case status == http.StatusOK || status == http.StatusPartialContent ||
+		status == http.StatusRequestedRangeNotSatisfiable:
+		outcome, observed = serveOK, true
+	case status == http.StatusServiceUnavailable && strings.Contains(bodyHead, "service not ready"):
+		// The typed readiness gate (xrpc ServiceUnavailable whose
+		// message carries the "service not ready: " prefix).
+	case status == http.StatusNotFound:
+		listed, lerr := lookupAdvertised(ctx, base, name)
+		switch {
+		case lerr != nil:
+			// The re-listing itself failed (fault window): transient.
+		case listed == nil:
+			assert.Unreachable("an advertised segment disappeared from the segment listing", details)
+			return serveFailed
+		default:
+			outcome, observed = serveFailed, true
+		}
+	case status >= 500:
+		outcome, observed = serveFailed, true
+	default:
+		// Some other 4xx: a malformed request from this harness, not a
+		// server-side contract observation. Log loudly, assert nothing.
+		logf("getSegment %s: unexpected client-error status %d body=%q", name, status, bodyHead)
+	}
+	if observed {
+		assert.Always(outcome == serveOK,
+			"getSegment serves every listed segment without server error", details)
+	}
+	return outcome
+}
+
+type verifyOutcome int
+
+const (
+	verifyOK verifyOutcome = iota
+	verifyViolation
+	verifyTransient
+	verifyServeFailed
+)
+
+// verifySegment downloads one advertised segment and checks the bytes
+// against every advertisement observed for it during the check,
+// applying the retry discipline documented on runQuietDurabilityCheck.
+// Status-level outcomes are judged by checkSegmentServable; only the
+// byte-level size/checksum comparison is decided here.
+func verifySegment(ctx context.Context, protectedUntil time.Time, adv advertisedSegment) (verifyOutcome, map[string]any) {
+	// observed accumulates every advertisement seen for this segment:
+	// the pre-download listing entry, each retry re-listing, and the
+	// final settle re-listing. A download matching any of them is a
+	// converged (accepted) observation.
+	observed := []advertisedSegment{adv}
+	appendObserved := func(a *advertisedSegment) {
+		if a == nil {
+			return
+		}
+		for _, o := range observed {
+			if o.SizeBytes == a.SizeBytes && o.Checksum == a.Checksum {
+				return
+			}
+		}
+		observed = append(observed, *a)
+	}
+	sizeCap := func() int64 {
+		var m int64
+		for _, o := range observed {
+			if o.SizeBytes > m {
+				m = o.SizeBytes
+			}
+		}
+		return m
+	}
+	observedDetails := func() []map[string]any {
+		out := make([]map[string]any, 0, len(observed))
+		for _, o := range observed {
+			out = append(out, map[string]any{"size": o.SizeBytes, "checksum": o.Checksum})
+		}
+		return out
+	}
+
+	const mismatchAttempts = 3
+	transientLeft := 5
+	for attempt := 1; attempt <= mismatchAttempts; attempt++ {
+		if ctx.Err() != nil || !time.Now().Before(protectedUntil) {
+			return verifyTransient, map[string]any{"name": adv.Name, "reason": "protected span ended"}
+		}
+		data, status, bodyHead, err := downloadSegment(ctx, adv.Name, sizeCap())
+		switch checkSegmentServable(ctx, localAPIBase, adv.Name, status, bodyHead, err) {
+		case serveTransient:
+			transientLeft--
+			logf("durability: getSegment %s transient status=%d err=%v (%d retries left)",
+				adv.Name, status, err, transientLeft)
+			if transientLeft <= 0 || !sleepCtx(ctx, 2*time.Second) {
+				return verifyTransient, map[string]any{"name": adv.Name, "status": status, "err": fmt.Sprint(err)}
+			}
+			// A legitimately rewritten (grown) segment can trip the
+			// download size cap; refresh the advertisement set so the
+			// cap converges on the current generation.
+			if post, perr := lookupAdvertised(ctx, localAPIBase, adv.Name); perr == nil {
+				appendObserved(post)
+			}
+			attempt-- // transient retries do not consume mismatch attempts
+			continue
+		case serveFailed:
+			// Already asserted inside the helper (500 / stable 404 /
+			// vanished listing entry).
+			return verifyServeFailed, map[string]any{"name": adv.Name, "status": status, "body": bodyHead}
+		}
+		// serveOK: a 200 with the full body in hand.
+
+		gotSize := int64(len(data))
+		gotChecksum, parseErr := sealedChecksumHex(data)
+
+		// Re-fetch the advertisement: compaction rewrites in place (same
+		// name, new bytes, new checksum) and is not paused by the quiet
+		// window, so the bytes may match a later listing generation.
+		post, postErr := lookupAdvertised(ctx, localAPIBase, adv.Name)
+		if postErr != nil {
+			transientLeft--
+			logf("durability: re-listing after %s download failed (transient): %v (%d retries left)",
+				adv.Name, postErr, transientLeft)
+			if transientLeft <= 0 || !sleepCtx(ctx, 2*time.Second) {
+				return verifyTransient, map[string]any{"name": adv.Name, "err": fmt.Sprint(postErr)}
+			}
+			attempt--
+			continue
+		}
+		appendObserved(post)
+
+		matchesAny := func() bool {
+			if parseErr != nil {
+				return false
+			}
+			for _, o := range observed {
+				if gotSize == o.SizeBytes && gotChecksum == o.Checksum {
+					return true
+				}
+			}
+			return false
+		}
+		if matchesAny() {
+			return verifyOK, map[string]any{"name": adv.Name, "size": gotSize, "checksum": gotChecksum}
+		}
+		if attempt == mismatchAttempts {
+			// Final settle: compaction's manifest refresh runs only
+			// after a whole rewrite chunk finishes, so give it one more
+			// beat and accept a match against the settled listing too.
+			if sleepCtx(ctx, 5*time.Second) {
+				if final, ferr := lookupAdvertised(ctx, localAPIBase, adv.Name); ferr == nil {
+					appendObserved(final)
+				}
+			}
+			if matchesAny() {
+				return verifyOK, map[string]any{"name": adv.Name, "size": gotSize, "checksum": gotChecksum}
+			}
+			return verifyViolation, map[string]any{
+				"name":     adv.Name,
+				"status":   status,
+				"got_size": gotSize, "got_checksum": gotChecksum,
+				"parse_err":               fmt.Sprint(parseErr),
+				"observed_advertisements": observedDetails(),
+			}
+		}
+		logf("durability: %s matched no observed advertisement (attempt %d/%d); retrying",
+			adv.Name, attempt, mismatchAttempts)
+		if !sleepCtx(ctx, 5*time.Second) {
+			return verifyTransient, map[string]any{"name": adv.Name, "reason": "deadline"}
+		}
+	}
+	// Not reachable: the final attempt returns above.
+	return verifyTransient, map[string]any{"name": adv.Name, "reason": "retry loop exit"}
+}
+
+// downloadSegment fetches the whole segment body, reading at most
+// sizeCap+1 bytes so an over-advertised-size response can never be
+// silently truncated into the byte-level comparison. A non-200 status
+// is returned with its body head and a nil error; the caller
+// classifies it.
+func downloadSegment(ctx context.Context, name string, sizeCap int64) ([]byte, int, string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
+		localAPIBase+"/xrpc/network.bsky.jetstream.getSegment?name="+neturl.QueryEscape(name), nil)
+	if err != nil {
+		return nil, 0, "", err
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, 0, "", err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return nil, resp.StatusCode, string(b), nil
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, sizeCap+1))
+	if err != nil {
+		return nil, resp.StatusCode, "", err
+	}
+	if int64(len(data)) > sizeCap {
+		return nil, resp.StatusCode, "", fmt.Errorf("body exceeds the advertised size cap %d bytes", sizeCap)
+	}
+	return data, resp.StatusCode, "", nil
+}
+
+// sealedChecksumHex writes the downloaded bytes to a temp file, opens
+// them with the public segment package (which re-hashes the metadata
+// region against the header checksum), verifies the sealed metadata,
+// and returns the header checksum in the listSegments hex rendering.
+func sealedChecksumHex(data []byte) (string, error) {
+	tmp, err := os.CreateTemp("", "durability-*.jss")
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = os.Remove(tmp.Name()) }()
+	if _, werr := tmp.Write(data); werr != nil {
+		_ = tmp.Close()
+		return "", werr
+	}
+	if cerr := tmp.Close(); cerr != nil {
+		return "", cerr
+	}
+	rd, err := segment.Open(segment.ReaderConfig{Path: tmp.Name()})
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = rd.Close() }()
+	if verr := segment.VerifySealedMetadata(rd); verr != nil {
+		return "", verr
+	}
+	// Same rendering as internal/xrpcapi's checksumHex, which produces
+	// the listSegments `checksum` field and the getSegment ETag.
+	return fmt.Sprintf("%016x", rd.Header().Checksum), nil
+}
+
+// sleepCtx sleeps d unless ctx ends first; reports whether it slept
+// the full duration.
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(d):
+		return true
+	}
 }
