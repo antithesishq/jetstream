@@ -1,0 +1,144 @@
+---
+sut_path: /home/exedev/jetstream
+commit: 7081374 (branch antithesis-dst)
+updated: 2026-08-05
+---
+
+# Roadmap — gated stages
+
+Standing rules: one Antithesis run at a time; every gate run gets a
+written hypothesis table before launch (reachability-analysis.md
+style); a gate passes only on its stated criteria, and the previous
+coverage baseline (43/45 probes, zero counterexamples on green
+properties) must not regress at any gate.
+
+Current baseline (after run 5): all workload machinery validated,
+crash-recovery cycles abundant (~3,600/hour), two starter properties
+partially implemented, two probes unreached with closed explanations.
+
+## Stage 1 — Quiet periods, kill ledger, first P0 durability property
+
+**Build**
+- `ANTITHESIS_STOP_FAULTS` quiet-window helper in the workload; the
+  kill command suppresses itself during quiet windows (correction C5 —
+  without this, "a restart in the window is self-inflicted" breaks).
+- Kill ledger: the kill command records signal + timestamp in the
+  jetstream container fs so restart accounting has ground truth
+  (feeds `no-unexplained-daemon-exit` later).
+- Implement `advertised-segment-always-servable` in the egress driver:
+  listSegments → immediate getSegment, quiet-window retry discipline
+  before declaring a violation (compaction rename windows).
+- Implement the client-observable clause of
+  `durable-metadata-never-ahead-of-segment-data`: after a kill +
+  quiet window, every advertised segment serves bytes matching its
+  advertised checksum/size.
+
+**Gate run (60 min)**
+- Pass: quiet-window probe reached; kill count ≈ ledger count; the two
+  new Always properties evaluate >100× with zero counterexamples OR
+  every counterexample survives triage as a real finding; baseline
+  holds.
+- Fail action: false positives mean the retry/quiet discipline is
+  wrong — fix the workload, not the property, and re-gate.
+
+## Stage 2 — Dictionary rotation (Q19)
+
+**Build**
+- Second binary from a byte-patched dictionary (bytes 4–8 of the
+  embedded blob), one image, marker-file entrypoint selection.
+- `anytime_flip_dictionary`: flip marker + kill (reuses stage-1 kill).
+- Client-side probes at both `refreshDict` arms
+  (`internal/client/live.go` — free, not linked into the SUT binary).
+- Workload: compressed-consumer loss check across rotation
+  (reconnect resumes at lastSeq, zero events lost).
+
+**Gate run (60 min)**
+- Pass: rotation 400s observed; refetch-and-reconnect-compressed arm
+  reached; no-loss-across-renegotiation evaluates green; baseline
+  holds. The shed-compression arm is NOT a pass criterion (needs an
+  A→B→A race or a fault inside the 400→refetch window — record its
+  count, expect rare or zero).
+- Fail action: if the flip never lands mid-connection, add a fast
+  double-flip mode before re-gating.
+
+## Stage 3 — Serve-path correctness properties (thin client)
+
+**Build**
+- `cutover-seam-monotonic-and-gapless`: thick-client sessions assert
+  one ordered, gapless stream across backfill→live cutover and §14
+  re-backfill (Profile B makes re-backfill frequent: 17/hour today).
+- `hello-gated-cursor-never-resumes-below-floor`: hello-mode connects
+  with saved cursors. The v2-policy clause is **expected to fail**
+  (Q12) — a red gate is the deliverable, not a defect in the harness.
+
+**Gate run (60 min)**
+- Pass: cutover-seam clauses evaluate >0 under kills with zero
+  counterexamples; the hello-gated no-hole clause is green; the
+  v2-policy clause is red with counterexamples that triage to the
+  documented Q12 mechanism.
+- Fail action: a red cutover-seam needs log-level triage before any
+  workload change — it is a plausible real bug.
+
+## Stage 4 — Merged sim+oracle privileged workload
+
+**Build** (the largest stage; consider a 15 min smoke run before the
+gate)
+- New in-module `cmd/` binary linking `internal/simulator/world` +
+  `internal/oracle`; replaces the standalone simulator container.
+- `GroundTruthFromWorld` by pointer; `CompareEventLogCoverage` behind
+  quiet windows; `Trace` to `$ANTITHESIS_OUTPUT_DIR/oracle-trace.jsonl`.
+- FaultPlan arming as direct Go calls (application-protocol faults:
+  CAR truncation, getRepo/listRepos/PLC faults, replay/inject
+  schedules).
+- World account creation at runtime → flips the merge-discovery probe.
+- `first_seed_world` markers + adversarial records.
+
+**Gate run (60 min)**
+- Pass: `firehose-ground-truth-coverage` evaluates in quiet windows
+  with zero counterexamples; merge-discovery probe flips (44/45);
+  application-protocol fault probes reached; no Antithesis session
+  errors; baseline holds.
+- Fail action: seam bugs between world and checkers are expected —
+  bisect with the 15 min smoke-run loop, keep the gate at 60.
+
+## Stage 5 — Expected-to-fail P0 regression targets
+
+**Build**
+- `subscriber-seq-content-stable-across-restart` (Q9): privileged
+  workload records seq→payload-hash across kills; expected RED, fix
+  is seq leasing.
+- `witnessed-at-monotonic-under-concurrent-ingest` (Q10): SUT-side
+  ratchet check in `appendLocked` via `internal/dst`; needs zero
+  faults; expected RED.
+
+**Gate run (60 min)**
+- Pass: both properties red with counterexamples that reproduce the
+  documented mechanisms; everything else green. The counterexamples
+  are the deliverable — hand them to the maintainer with moments.
+- After upstream fixes land: these flip to green regression guards
+  and the gate criterion inverts.
+
+## Stage 6 — Scale and profile matrix
+
+**Build**
+- Raise `JETSTREAM_SIM_COMMITS_PER_SEC` toward the ~415/s production
+  regime; add the #289 profile (256 MiB readable-log retention).
+- Implement `ingest-keeps-pace-with-firehose` and
+  `cold-read-bounded-work-per-batch` with their precondition guards
+  (vacuity rules from the catalog).
+- Define the standing profile rotation (A / B / #289) for routine runs.
+
+**Gate run (60 min, one per profile)**
+- Pass: throughput preconditions non-vacuous (guards evaluate, not
+  skip); liveness properties green in quiet windows; resource
+  properties bounded.
+- Exit state: the harness runs unattended on a profile rotation and
+  every new run is triaged against a stable, fully-explained baseline.
+
+## Parked (no stage)
+
+- Adversarial-slow shed: structurally shadowed by frameWriteTimeout;
+  reachable only if the maintainer changes the detector or adds a
+  test knob. Revisit after the internal finding is discussed.
+- Reporting the shed finding upstream: user decided to keep internal
+  (2026-08-04).
