@@ -171,6 +171,38 @@ and merge discovery needs runtime account creation the simulator does
 not expose (merged sim+oracle workload territory). Both `Unreachable`
 probes stayed silent through ~3,600 crash-recovery cycles.
 
+## Stage 1 gate hypotheses (written before launch)
+
+Changes under test: anytime_quiet_durability_check (jetstream
+container), the shared servability helper in the egress driver, the
+kill ledger with attempted semantics, quiet-window kill suppression
+(C5). Config unchanged from run 5 (Profile B, retry 45s,
+plan-max-entries 8).
+
+Expected REACHED (new): "workload requested a fault-quiet period";
+"the kill ledger recorded a signal"; "the durability check verified an
+advertised segment".
+
+Expected evaluated with NO counterexamples (new Always): "getSegment
+serves every listed segment without server error" (egress fires it on
+every download; the quiet check adds in-window evaluations);
+"an advertised segment downloads with its advertised size and
+checksum".
+
+Expected UNREACHED: "an advertised segment disappeared from the
+segment listing" (Unreachable — no retire path exists); the two
+pre-existing Unreachables; shed; merge discovery.
+
+Baseline: every probe reached in run 5 stays reached. Kill counts will
+drop versus run 5 (quiet windows suppress kills and each
+suppression-window is ~2-3 min of the hour) — counts are context, not
+criteria.
+
+Known accepted residuals (reviewer B, delta review): marker-boundary
+and clock-skip races can only abort-without-assert; worst-case command
+duration ~165s is untested against any platform command ceiling — if
+truncation noise appears, trim the ready span next iteration.
+
 ### Ranked follow-ups
 
 1. `anytime_kill` — unlocks both recovery arms, deterministic
