@@ -9,12 +9,20 @@ updated: 2026-08-05
 Standing rules: one Antithesis run at a time; every gate run gets a
 written hypothesis table before launch (reachability-analysis.md
 style); a gate passes only on its stated criteria, and the previous
-coverage baseline (43/45 probes, zero counterexamples on green
-properties) must not regress at any gate.
+coverage baseline (every previously-reached probe still reached, no
+counterexamples on green properties) must not regress at any gate.
+
+**Gate criteria are binary.** A new probe or property passes its gate
+when it is reached **at least once**; a run passes when it produces
+**no counterexamples** (or every counterexample triages to a real
+finding). Never set minimum example counts — optimizing for quantity
+distorts the workload and can make overall reachability harder.
+Observed counts are context for triage, not pass/fail conditions.
 
 Current baseline (after run 5): all workload machinery validated,
-crash-recovery cycles abundant (~3,600/hour), two starter properties
-partially implemented, two probes unreached with closed explanations.
+crash-recovery cycles routine, two starter properties partially
+implemented, two probes unreached with closed explanations (shed
+shadowing; simulator account creation).
 
 ## Stage 1 — Quiet periods, kill ledger, first P0 durability property
 
@@ -34,10 +42,10 @@ partially implemented, two probes unreached with closed explanations.
   advertised checksum/size.
 
 **Gate run (60 min)**
-- Pass: quiet-window probe reached; kill count ≈ ledger count; the two
-  new Always properties evaluate >100× with zero counterexamples OR
-  every counterexample survives triage as a real finding; baseline
-  holds.
+- Pass: quiet-window probe reached; the kill ledger recorded at least
+  one kill; the two new Always properties evaluated at least once with
+  no counterexamples (or every counterexample triages to a real
+  finding); baseline holds.
 - Fail action: false positives mean the retry/quiet discipline is
   wrong — fix the workload, not the property, and re-gate.
 
@@ -53,11 +61,12 @@ partially implemented, two probes unreached with closed explanations.
   (reconnect resumes at lastSeq, zero events lost).
 
 **Gate run (60 min)**
-- Pass: rotation 400s observed; refetch-and-reconnect-compressed arm
-  reached; no-loss-across-renegotiation evaluates green; baseline
-  holds. The shed-compression arm is NOT a pass criterion (needs an
-  A→B→A race or a fault inside the 400→refetch window — record its
-  count, expect rare or zero).
+- Pass: a rotation 400 observed at least once;
+  refetch-and-reconnect-compressed arm reached;
+  no-loss-across-renegotiation evaluated at least once with no
+  counterexamples; baseline holds. The shed-compression arm is NOT a
+  pass criterion (needs an A→B→A race or a fault inside the
+  400→refetch window — note whether it fired, expect rare or zero).
 - Fail action: if the flip never lands mid-connection, add a fast
   double-flip mode before re-gating.
 
@@ -72,8 +81,8 @@ partially implemented, two probes unreached with closed explanations.
   (Q12) — a red gate is the deliverable, not a defect in the harness.
 
 **Gate run (60 min)**
-- Pass: cutover-seam clauses evaluate >0 under kills with zero
-  counterexamples; the hello-gated no-hole clause is green; the
+- Pass: cutover-seam clauses evaluated at least once under kills with
+  no counterexamples; the hello-gated no-hole clause is green; the
   v2-policy clause is red with counterexamples that triage to the
   documented Q12 mechanism.
 - Fail action: a red cutover-seam needs log-level triage before any
@@ -94,8 +103,8 @@ gate)
 - `first_seed_world` markers + adversarial records.
 
 **Gate run (60 min)**
-- Pass: `firehose-ground-truth-coverage` evaluates in quiet windows
-  with zero counterexamples; merge-discovery probe flips (44/45);
+- Pass: `firehose-ground-truth-coverage` evaluated at least once in a
+  quiet window with no counterexamples; merge-discovery probe reached;
   application-protocol fault probes reached; no Antithesis session
   errors; baseline holds.
 - Fail action: seam bugs between world and checkers are expected —
