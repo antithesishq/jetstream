@@ -41,6 +41,19 @@ as `GOFLAGS=-tags=antithesis antithesis-go-instrumentor ...`, which
 produced `cmd/jetstream/antithesis_catalog.go` ("1 catalog written").
 Keep the GOFLAGS on every instrumentor invocation.
 
+**One instrumentor run PER BINARY, with per-run exclusions (found
+2026-08-06).** A single shared run gives every binary the same module
+identity: the notifier hash derives from the symbol-table CONTENT, and
+`-prefix` renames only the file. The platform deduplicates "Software
+was instrumented" per module, so the report listed only the simulator
+(it boots first) — jetstream looked uninstrumented and its coverage
+identity was ambiguous. The Dockerfile now runs the instrumentor three
+times, each excluding the mains that binary can never execute, which
+makes each tree's content — and module hash — unique. Each image ships
+exactly the symbol files for the binaries it runs. Expected from the
+next run onward: three distinct entries under "Software was
+instrumented" (jetstream, simulator, workload).
+
 ## Bootstrap property
 
 `dst.ServeStarted()` fires in `cmd/jetstream/main.go` `runServe`, after

@@ -31,21 +31,40 @@ COPY . .
 # mode). GOFLAGS exposes the `antithesis` build tag so assertions inside
 # tag-gated files (internal/dst/dst_enabled.go) are cataloged; without it
 # the cataloger resolves the stub and writes no catalog.
+#
+# ONE INSTRUMENTOR RUN PER BINARY, each with its own -prefix AND its
+# own exclusion list. A single shared run gives all binaries one module
+# identity (the module hash derives from the symbol-table CONTENT, so
+# -prefix alone does not split it) and the platform then deduplicates
+# "Software was instrumented" to whichever process registers first (the
+# simulator, which boots first) — jetstream's coverage identity becomes
+# ambiguous. Excluding the mains each binary can never execute makes
+# every tree's instrumented content — and therefore its module hash —
+# unique, so all three binaries register as distinct modules.
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
-    mkdir -p /instrumented && \
+    mkdir -p /instr-jetstream /instr-simulator /instr-workload && \
+    printf '%s\n' antithesis/workload cmd/simulator cmd/client cmd/compare testing > /tmp/excl-jetstream && \
+    printf '%s\n' antithesis/workload cmd/jetstream cmd/client cmd/compare testing > /tmp/excl-simulator && \
+    printf '%s\n' cmd/jetstream cmd/simulator cmd/client cmd/compare testing > /tmp/excl-workload && \
     GOFLAGS=-tags=antithesis go tool antithesis-go-instrumentor \
-      -skip_test_files=true /src /instrumented
+      -skip_test_files=true -prefix jetstream -exclude /tmp/excl-jetstream /src /instr-jetstream && \
+    GOFLAGS=-tags=antithesis go tool antithesis-go-instrumentor \
+      -skip_test_files=true -prefix simulator -exclude /tmp/excl-simulator /src /instr-simulator && \
+    GOFLAGS=-tags=antithesis go tool antithesis-go-instrumentor \
+      -skip_test_files=true -prefix workload -exclude /tmp/excl-workload /src /instr-workload
 
-# Compile the instrumented tree, not /src. cgo must stay ON.
-WORKDIR /instrumented/customer
+# Compile each binary from ITS OWN instrumented tree. cgo must stay ON.
 ENV CGO_ENABLED=1
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
+    cd /instr-jetstream/customer && \
     go build -tags antithesis -trimpath -buildvcs=false \
       -o /out/jetstream ./cmd/jetstream && \
+    cd /instr-simulator/customer && \
     go build -tags antithesis -trimpath -buildvcs=false \
       -o /out/simulator ./cmd/simulator && \
+    cd /instr-workload/customer && \
     go build -tags antithesis -trimpath -buildvcs=false \
       -o /out/jetstream-workload ./antithesis/workload/cmd/workload
 
@@ -58,9 +77,10 @@ RUN apt-get update && \
     rm -rf /var/lib/apt/lists/*
 
 COPY --from=build /out/jetstream /out/simulator /usr/local/bin/
-# Symbol table for coverage symbolization. The filename must stay exactly
-# as the instrumentor emitted it.
-COPY --from=build /instrumented/symbols/*.sym.tsv /symbols/
+# Symbol tables for coverage symbolization, one per binary shipped in
+# this image. Filenames must stay exactly as the instrumentor emitted
+# them (<prefix>-go-<hash>.sym.tsv).
+COPY --from=build /instr-jetstream/symbols/*.sym.tsv /instr-simulator/symbols/*.sym.tsv /symbols/
 
 RUN mkdir -p /data
 
@@ -83,6 +103,9 @@ FROM runtime AS server
 
 COPY antithesis/server/jetstream-supervise.sh /usr/local/bin/jetstream-supervise
 COPY --from=build /out/jetstream-workload /opt/antithesis/test/v1/main/helper_workload
+# The workload binary also runs in this container (anytime_ commands),
+# so its symbol table ships here too.
+COPY --from=build /instr-workload/symbols/*.sym.tsv /symbols/
 RUN chmod +x /usr/local/bin/jetstream-supervise && \
     mkdir -p /var/antithesis-harness && \
     ln -s helper_workload /opt/antithesis/test/v1/main/anytime_kill_jetstream && \
@@ -106,7 +129,7 @@ RUN chmod +x /usr/local/bin/setup-complete.sh /usr/local/bin/workload-entrypoint
 # relative symlinks to it, and the driver dispatches on argv[0].
 # Relative links survive snouty's host-side template extraction, which
 # an absolute /usr/local/bin target does not.
-COPY --from=build /instrumented/symbols/*.sym.tsv /symbols/
+COPY --from=build /instr-workload/symbols/*.sym.tsv /symbols/
 COPY antithesis/test/v1/ /opt/antithesis/test/v1/
 COPY --from=build /out/jetstream-workload /opt/antithesis/test/v1/main/helper_workload
 
