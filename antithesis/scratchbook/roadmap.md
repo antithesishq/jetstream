@@ -116,12 +116,12 @@ available than in this gate run).
   counterexamples; baseline holds. The shed-compression arm is NOT a
   pass criterion (needs an A→B→A race or a fault inside the
   400→refetch window — note whether it fired, expect rare or zero).
-- Inherited criteria from post-stage-1 fixes: "Software was
-  instrumented" lists THREE distinct modules (jetstream, simulator,
-  workload — per-binary instrumentation landed 2026-08-06); the
-  durability probes stay reached at the 1-in-10 draw rate; re-check
-  the live-reconnect probe (possible but rare via packet-drop-induced
-  client timeouts — the fault model never terminates connections).
+- Inherited from post-stage-1 fixes: the durability probes stay
+  reached at the 1-in-10 draw rate; re-check the live-reconnect probe
+  (possible but rare via packet-drop-induced client timeouts — the
+  fault model never terminates connections). Note "Software was
+  instrumented" lists ONE module by design (shared instrumentation
+  run; see setup-notes.md) — not a defect.
 - Fail action: if the flip never lands mid-connection, add a fast
   double-flip mode before re-gating.
 

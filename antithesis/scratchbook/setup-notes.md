@@ -41,18 +41,22 @@ as `GOFLAGS=-tags=antithesis antithesis-go-instrumentor ...`, which
 produced `cmd/jetstream/antithesis_catalog.go` ("1 catalog written").
 Keep the GOFLAGS on every instrumentor invocation.
 
-**One instrumentor run PER BINARY, with per-run exclusions (found
-2026-08-06).** A single shared run gives every binary the same module
-identity: the notifier hash derives from the symbol-table CONTENT, and
-`-prefix` renames only the file. The platform deduplicates "Software
-was instrumented" per module, so the report listed only the simulator
-(it boots first) — jetstream looked uninstrumented and its coverage
-identity was ambiguous. The Dockerfile now runs the instrumentor three
-times, each excluding the mains that binary can never execute, which
-makes each tree's content — and module hash — unique. Each image ships
-exactly the symbol files for the binaries it runs. Expected from the
-next run onward: three distinct entries under "Software was
-instrumented" (jetstream, simulator, workload).
+**Shared-module display is expected — do not "fix" it (settled
+2026-08-06).** All three binaries build from ONE instrumentor run, so
+they share one module identity, and the report's "Software was
+instrumented" deduplicates per module: it lists a single entry named
+after whichever process registered first (the simulator — it boots
+before jetstream). This is display-level. Proof that every binary
+registers coverage at runtime: the `init_coverage_module() invoked`
+events carry per-process details — the gate run shows
+`/usr/local/bin/jetstream`, `/usr/local/bin/simulator`, and
+`helper_workload` (in both containers) each invoking it with the shared
+symbol table. A per-binary instrumentation split (three -prefix +
+-exclude runs) was implemented, verified, and then reverted on the
+user's direction: the platform handles the shared module fine, and the
+single-run build is simpler and ~3x faster to instrument. If per-binary
+attribution is ever wanted, the reverted commit (1a22380) is the
+recipe.
 
 ## Bootstrap property
 
