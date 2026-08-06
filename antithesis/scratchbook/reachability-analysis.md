@@ -228,6 +228,22 @@ Findings and context:
 - **One strict baseline miss**: live-reconnect (5 → 0). Fault-timing
   dependent, plausibly crowded out by quiet windows eating fault
   budget. Not a correctness property; re-check on the stage-2 gate.
+
+**Post-gate correction (2026-08-06, from the user — authoritative):**
+the Antithesis network fault model NEVER terminates connections; the
+worst it does is drop packets for a period. Connections terminate only
+when a process dies. So the reconnect probe's only trigger is a
+packet-drop window outlasting the atmos client's own read/keepalive
+timeout (the client closes and redials itself) — "a network fault
+severs the connection" was the wrong mental model. Since the simulator
+process is never killed, the probe is rare by construction. Recorded
+in process-topology.md. Two stage-1 tweaks follow from this:
+the quiet check now runs 1-in-10 draws (preserve fault budget for
+long packet-drop windows), and a deterministic reconnect would require
+a workload-driven SIMULATOR process kill — parked, because a sim
+restart resets its in-memory firehose ring and changes upstream
+semantics (a restore-from-backup scenario worth testing deliberately,
+not as a side effect).
 - No command-duration ceiling noise (durability check: 1,526 runs,
   all completing).
 

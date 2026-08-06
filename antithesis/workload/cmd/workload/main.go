@@ -993,6 +993,16 @@ type advertisedSegment struct {
 }
 
 func runQuietDurabilityCheck() {
+	// Draw gate: each full check costs a 90s platform quiet window, and
+	// the stage-1 gate run showed the composer invokes this command
+	// ~1,500 times per hour — enough quiet time to crowd out the
+	// fault-dependent probes (the live-reconnect probe went 5 -> 0).
+	// Run 1-in-10 draws; reachability needs at least one, not volume.
+	if pick([]int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}) != 0 {
+		logf("durability: skipped this draw (preserving fault budget)")
+		return
+	}
+
 	// (a) Same-container marker first, sized for the readiness wait, so
 	// anytime_kill_jetstream is suppressed from the very start.
 	if err := writeQuietMarker(time.Now().Unix() + readySpanSeconds + quietSlackSeconds); err != nil {

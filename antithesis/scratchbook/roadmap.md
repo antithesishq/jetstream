@@ -88,6 +88,16 @@ self-suppressed; ledger count exactly equals signal count); the ~165s
 worst-case check duration hit no platform ceiling. Attempt 1 of this
 gate was voided by a tenant restart (no data).
 
+**Post-gate tweaks (2026-08-06, user-directed):** the quiet check now
+runs 1-in-10 draws — the gate run's ~1,500 invocations/hour bought far
+more quiet time than reachability needs and crowded out fault-dependent
+probes. Fault-model correction recorded in process-topology.md and
+reachability-analysis.md: platform network faults only drop packets and
+never terminate connections; only process death does. The stage-2 gate
+hypothesis table must account for both (reconnect probe: possible but
+rare via packet-drop-induced client timeouts; more fault budget
+available than in this gate run).
+
 ## Stage 2 — Dictionary rotation (Q19)
 
 **Build**
