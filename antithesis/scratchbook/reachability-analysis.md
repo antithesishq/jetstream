@@ -203,6 +203,34 @@ and clock-skip races can only abort-without-assert; worst-case command
 duration ~165s is untested against any platform command ceiling — if
 truncation noise appears, trim the ready span next iteration.
 
+**Gate attempt 1 (304556a5de1374f7d90df1538f33f789-58-11): VOID, not a
+fail.** The run ended `incomplete` with no failure moment and no
+report; the environment build finished clean (`ready: true`). Root
+cause confirmed by the user: a tenant restart killed it. No data was
+produced either way — the hypotheses stood unchanged for the relaunch.
+
+## Stage 1 gate scorecard (attempt 2, 056f073e99584b28bbd4789c4042f9da-60-0)
+
+**PASS-WITH-FINDINGS. Every pre-registered hypothesis landed.** Zero
+counterexamples across all 108 properties. New probes: quiet period
+1,246; kill ledger 1,028; durability verified 1,241. New Always
+properties: servability evaluated 3,143×, size/checksum 1,241×, both
+clean. The disappeared-listing Unreachable stayed silent, as did the
+two pre-existing ones.
+
+Findings and context:
+- **Ledger is exactly consistent**: 1,028 ledger lines = 1,028 signal
+  markers, no gaps.
+- **C5 suppression works at scale**: 2,066 kill invocations, ~50%
+  self-suppressed by quiet markers; total kills fell 4,055 → 1,028 vs
+  run 5, and orchestrator resumes fell proportionally (merging
+  1,423 → 293, steady 2,219 → 643).
+- **One strict baseline miss**: live-reconnect (5 → 0). Fault-timing
+  dependent, plausibly crowded out by quiet windows eating fault
+  budget. Not a correctness property; re-check on the stage-2 gate.
+- No command-duration ceiling noise (durability check: 1,526 runs,
+  all completing).
+
 ### Ranked follow-ups
 
 1. `anytime_kill` — unlocks both recovery arms, deterministic

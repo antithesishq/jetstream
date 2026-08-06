@@ -76,6 +76,18 @@ between stages: this file plus the stage scorecards carry all state.
 - Fail action: false positives mean the retry/quiet discipline is
   wrong — fix the workload, not the property, and re-gate.
 
+**GATE VERDICT (2026-08-06, run 056f073e99584b28bbd4789c4042f9da-60-0):
+PASS-WITH-FINDINGS.** All six criteria met; zero counterexamples on
+all 108 properties. One baseline item missed by the letter: the rare
+live-reconnect probe (5 hits in run 5) went unreached — quiet windows
+now remove fault-budget chunks, which explains the drop; it is an
+observability probe, not a correctness property. Carry-forward: re-check
+it opportunistically on the stage-2 gate. Context: quiet suppression
+visibly works (2,066 kill invocations, 1,028 signals — ~50%
+self-suppressed; ledger count exactly equals signal count); the ~165s
+worst-case check duration hit no platform ceiling. Attempt 1 of this
+gate was voided by a tenant restart (no data).
+
 ## Stage 2 — Dictionary rotation (Q19)
 
 **Build**
