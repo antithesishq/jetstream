@@ -247,6 +247,37 @@ not as a side effect).
 - No command-duration ceiling noise (durability check: 1,526 runs,
   all completing).
 
+## Stage 1.5 gate hypotheses (written before launch)
+
+Changes under test: commit c2be4ad (13 SUT probes, range contract,
+freeze-watermark quiet checks, paired cursor, did-marker clauses,
+SIGTERM budget watch, strictly-increasing upgrade) plus the earlier
+restart:always switch, 1-in-4 kill dice, 1-in-10 quiet draw, and
+surfaced backfill errors. Binary criteria live in roadmap.md Stage 1.5.
+
+Reviewer-supplied pre-registrations:
+- A freeze-window counterexample whose moment shows chained network
+  faults covering the whole >5-min span triages ENVIRONMENTAL (extend
+  frozenBudget), not a SUT bug.
+- A v2-accept counterexample requires the rare Q9-regression +
+  boundary-jump coincidence; details carry accepted/fresh_floor/k for
+  one-glance triage.
+- Expected rare-or-zero (fine either way): the freeze violation branch
+  (needs a >5-min frozen span in one timeline), generation-changed
+  Sometimes (report-only; reached once locally), backfill fatal
+  Reachable, "a backfill or live record drop was counted".
+- SIGTERM + nonzero container exit = FINDING (shutdown-path error
+  leakage); exit 143 in the pre-notify startup window is known-benign;
+  TERM-watcher/kill/durability commands dying with the container are
+  pass-path noise.
+- v1 wire-clamp evaluations may be sparse (two cross-container scrapes
+  must bracket the read) — low counts are not a workload bug.
+- Kill counts should land near gate-run levels (~1,000/hr average via
+  the 1-in-4 dice) with occasional clusters; recovery arms stay
+  reached; sweep/session progress at or above the stage-1 gate run.
+- Live-reconnect probe: re-check opportunistically (more fault budget
+  than the stage-1 gate now that quiet draws are 1-in-10).
+
 ### Ranked follow-ups
 
 1. `anytime_kill` — unlocks both recovery arms, deterministic
