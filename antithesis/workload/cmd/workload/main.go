@@ -856,6 +856,25 @@ type killRecord struct {
 	PIDs   []int  `json:"pids"`
 }
 
+// lastKillUnix returns the unix_ts of the most recent ledger line, or
+// 0 when the ledger is absent/unreadable (fail-open: a lost spacing
+// bound is better than losing the fault entirely).
+func lastKillUnix() int64 {
+	b, err := os.ReadFile(killLedgerPath)
+	if err != nil {
+		return 0
+	}
+	lines := strings.Split(strings.TrimSpace(string(b)), "\n")
+	if len(lines) == 0 {
+		return 0
+	}
+	var rec killRecord
+	if json.Unmarshal([]byte(lines[len(lines)-1]), &rec) != nil {
+		return 0
+	}
+	return rec.UnixTS
+}
+
 func appendKillLedger(rec killRecord) error {
 	if err := os.MkdirAll(harnessDir, 0o755); err != nil {
 		return err
@@ -887,6 +906,17 @@ func runKillJetstream() {
 	// would break "a restart in the window is self-inflicted".
 	if until := quietUntilUnix(); until > time.Now().Unix() {
 		logf("kill suppressed by quiet window (until unix %d)", until)
+		return
+	}
+	// Minimum spacing since the last ATTEMPTED kill (ledger-backed).
+	// The run-5 vs stage-1-gate comparison showed unthrottled kills
+	// (~4,000/hour, one per ~30s of timeline) roughly HALVE client
+	// progress: every kill costs ~5-15s of recovery plus all in-flight
+	// driver sessions. 60s guarantees a productive-uptime majority
+	// between kills while leaving crash-recovery reachability intact —
+	// this is a starvation bound, not a count target.
+	if last := lastKillUnix(); last > 0 && time.Now().Unix()-last < 60 {
+		logf("kill suppressed by min spacing (last attempt unix %d)", last)
 		return
 	}
 	pids := findByComm("jetstream")
