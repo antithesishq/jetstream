@@ -30,7 +30,11 @@ via symlinks in `antithesis/test/v1/main/`:
   cycles. Bounded: 20–45 s.
 
 All randomness via `antithesis-sdk-go/random`. Commands always exit 0;
-assertions carry the failure signal.
+assertions carry the failure signal. (Convention: any randomness in Go
+workload code goes through the SDK's random module; if a bash template
+script ever needs a draw, read `/dev/urandom` — it is deterministic
+inside the Antithesis environment. Never `$RANDOM` or clock-derived
+seeds.)
 
 ### SUT coverage probes (internal/dst, `-tags antithesis` only)
 

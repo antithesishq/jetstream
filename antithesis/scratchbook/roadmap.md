@@ -122,13 +122,15 @@ available than in this gate run).
   fault model never terminates connections). Note "Software was
   instrumented" lists ONE module by design (shared instrumentation
   run; see setup-notes.md) — not a defect.
-- Kill min-spacing (2026-08-07): the run-5 vs gate A/B showed
+- Kill dice gate (2026-08-07): the run-5 vs gate A/B showed
   unthrottled kills (~4,000/hour) halve client progress, and the
   gate's healthy balance came from quiet-window suppression that the
-  1-in-10 draw gate mostly removed. The kill command now enforces 60s
-  minimum spacing via its own ledger (starvation bound, not a count
-  target). Expect: recovery arms still reached; sweep/session progress
-  at or above gate-run levels.
+  1-in-10 draw gate mostly removed. The kill command now rolls a
+  1-in-4 die through SDK randomness — deliberately NOT a time floor,
+  so the explorer can still fuzz kill CLUSTERS (back-to-back kills,
+  kill-during-recovery) while the average rate lands at the
+  empirically-good level. Expect: recovery arms still reached;
+  sweep/session progress at or above gate-run levels.
 - Fail action: if the flip never lands mid-connection, add a fast
   double-flip mode before re-gating.
 
