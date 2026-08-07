@@ -278,6 +278,26 @@ Reviewer-supplied pre-registrations:
 - Live-reconnect probe: re-check opportunistically (more fault budget
   than the stage-1 gate now that quiet draws are 1-in-10).
 
+## Stage 1.5 gate scorecard (b97297fbdb6c690f6e49e3be4af9735a-60-0)
+
+PASS-WITH-FINDINGS; every pre-registration held. Highlights:
+- 15/15 Unreachables silent through 757 kills and 135 bootstrap-resume
+  cycles; 7/7 new Always properties clean (136–386 evals); shutdown
+  budget clean (8 SIGTERM watches, all in budget).
+- **Live-reconnect recovered: 59** (0 at the stage-1 gate; 5 in run 5)
+  — the 1-in-10 quiet draw returned the fault budget as predicted.
+- Generation-changed Sometimes: 80 (jittered inter-part sleep works).
+- Kill dice landed 1-in-4.07 (757 kills/hr, clusters observed —
+  explorer fuzzes them); quiet draw 1-in-11.9.
+- **FINDING #1**: bootstrap listRepos timeout → daemon exit 1, no
+  retry (7×) — first real SUT finding of the campaign, surfaced by the
+  restart:always exit-code visibility. Details in roadmap.md.
+- Still unreached (fine): drop-counted Reachable (report-only), the
+  freeze-violation branch (needs a >5-min single-timeline freeze),
+  shed + merge-discovery (closed explanations).
+- Watch item: backfill ErrFatal fired ~once per sweep (1,008) —
+  classify the fatal error strings in a future driver pass.
+
 ### Ranked follow-ups
 
 1. `anytime_kill` — unlocks both recovery arms, deterministic

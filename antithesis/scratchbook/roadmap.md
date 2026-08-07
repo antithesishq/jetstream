@@ -178,6 +178,34 @@ reviewers' NO-GO items are addressed in the implementation)
     a durability check occasionally killed by the marker race.
 - Baseline holds.
 
+**GATE VERDICT (2026-08-07, run b97297fbdb6c690f6e49e3be4af9735a-60-0):
+PASS-WITH-FINDINGS.** Every binary criterion met: all 15 Unreachables
+silent, all 7 evaluation-required Always properties clean (136–386
+evals each), shutdown budget clean across 8 SIGTERM watches, all
+reachability rows reached, baseline holds, live-reconnect fully
+recovered (59, vs 0 at the stage-1 gate). The dice landed at 1-in-4.07
+and the quiet draw at 1-in-11.9. Report-only rows: generation-changed
+Sometimes reached 80× (the jittered sleep works); drop-counted still
+unreached.
+
+**FINDING #1 (real SUT behavior, surfaced by restart:always):**
+`jetstream-server` exited **1** seven times — a transient listRepos
+i/o timeout during bootstrap backfill aborts the daemon instead of
+retrying (`backfill/run.go` engine error → `orchestrator/bootstrap.go`
+→ exit 1; atmos retries cover repo downloads, not the listing pass).
+Trigger environmental (partition), response is the SUT's; the old
+supervisor masked it. Moment: input_hash -7477798148088146442, vtime
+51.558. **Maintainer decision needed:** retry/backoff the bootstrap
+listRepos pass, or declare crash-only and configure expected crashes.
+Pre-registered for the stage-2 gate: exit-1 with the
+bootstrap-listRepos-abort log signature = this known finding; any
+other nonzero signature is new.
+
+Also noted: backfill fatal Reachable fired 1,008× (≈once per sweep,
+likely connection-refused-during-restart classes) — tune the driver's
+error classification in a later pass; sweeps −6% vs stage-1 gate
+(within noise given 7 abort-restarts + kill clusters).
+
 ## Stage 2 — Dictionary rotation (Q19)
 
 **Build**
