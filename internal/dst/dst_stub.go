@@ -59,3 +59,19 @@ func StaleAsyncResyncDropped()       {}
 func BackfillRetrySucceeded()        {}
 func RecoveredIntoMergingPhase()     {}
 func RecoveredIntoSteadyStatePhase() {}
+
+// Q15 tripwire probes.
+
+func ReadLogAppendSeqMismatch(got, want uint64)                                 {}
+func ReadLogDurableRegressed(from, to uint64)                                   {}
+func ReadLogDurableBeyondTip(durable, tip uint64)                               {}
+func ReadLogNonDenseWindow(idx, entries, base, tip uint64)                      {}
+func PreparedBlockForeignOwner()                                                {}
+func PreparedBlockDoubleCommit()                                                {}
+func PreparedBlockOrderViolation(got, want uint64)                              {}
+func SealWithOutstandingPrepared(outstanding uint64)                            {}
+func BackfillForcedBatchExcludedCompletion(did string, lastSeq, nextSeq uint64) {}
+func RuntimeGoroutinePanicked(goroutine string, recovered any, stack []byte)    {}
+func BackfillDropMissingBlock(n int)                                            {}
+func ColdReplayNoProgress(current, stopSeq uint64)                              {}
+func DropCounted()                                                              {}

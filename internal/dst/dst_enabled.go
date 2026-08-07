@@ -3,6 +3,8 @@
 package dst
 
 import (
+	"fmt"
+
 	"github.com/antithesishq/antithesis-sdk-go/assert"
 )
 
@@ -267,4 +269,125 @@ func RecoveredIntoMergingPhase() {
 
 func RecoveredIntoSteadyStatePhase() {
 	assert.Reachable("the orchestrator resumed a crashed run from the steady-state phase", nil)
+}
+
+// ── Q15 tripwire probes ───────────────────────────────────────────────
+//
+// Unreachable markers placed ALONGSIDE existing invariant guards (Q15:
+// assert alongside, never replace). Each names a forbidden internal
+// state; the guard's panic or error return stays authoritative and no
+// control flow changes. The probes exist because the guards' own
+// failure signals are unreliable from a test report's vantage: an
+// errgroup panic races the process exit status (the exit-0 race), a
+// handler-goroutine panic is swallowed by net/http, and a returned
+// error surfaces as a generic persistence shutdown indistinguishable
+// from a disk fault.
+
+// ReadLogAppendSeqMismatch marks an append whose seq is not the
+// readable log's tip — the seq-allocator/readlog density contract
+// (the #244 regression tripwire). Fires alongside the panic at
+// internal/ingest/readlog.go.
+func ReadLogAppendSeqMismatch(got, want uint64) {
+	assert.Unreachable("a readable log append seq diverged from the tip",
+		map[string]any{"got": got, "want": want})
+}
+
+// ReadLogDurableRegressed marks the durable watermark moving backward.
+func ReadLogDurableRegressed(from, to uint64) {
+	assert.Unreachable("the readable log durable watermark regressed",
+		map[string]any{"from": from, "to": to})
+}
+
+// ReadLogDurableBeyondTip marks the durable watermark passing the
+// append tip — metadata claiming durability for events that were
+// never appended.
+func ReadLogDurableBeyondTip(durable, tip uint64) {
+	assert.Unreachable("the readable log durable watermark passed the tip",
+		map[string]any{"durable": durable, "tip": tip})
+}
+
+// ReadLogNonDenseWindow marks a cursor read finding the resident
+// window non-dense. Uniquely valuable among the readlog guards: its
+// panic lands in a net/http handler goroutine and is swallowed by the
+// stdlib recover, so without this probe the failure is invisible.
+func ReadLogNonDenseWindow(idx, entries, base, tip uint64) {
+	assert.Unreachable("a readable log read found a non-dense resident window",
+		map[string]any{"idx": idx, "entries": entries, "base": base, "tip": tip})
+}
+
+// PreparedBlockForeignOwner marks a prepared block committed to a
+// writer that did not prepare it (segment/writer.go guard).
+func PreparedBlockForeignOwner() {
+	assert.Unreachable("a prepared block was committed to a writer that did not prepare it", nil)
+}
+
+// PreparedBlockDoubleCommit marks a prepared block committed twice.
+func PreparedBlockDoubleCommit() {
+	assert.Unreachable("a prepared block was committed twice", nil)
+}
+
+// PreparedBlockOrderViolation marks prepared blocks committed out of
+// their prepare order — the async-flush pipeline's ordering contract.
+func PreparedBlockOrderViolation(got, want uint64) {
+	assert.Unreachable("prepared blocks were committed out of prepare order",
+		map[string]any{"got": got, "want": want})
+}
+
+// SealWithOutstandingPrepared marks a seal starting while prepared
+// blocks are uncommitted; the drainMu + asyncJobs.Wait protocol exists
+// to make this precondition hold at rotation (segment/seal.go guard).
+func SealWithOutstandingPrepared(outstanding uint64) {
+	assert.Unreachable("a seal started with uncommitted prepared blocks outstanding",
+		map[string]any{"outstanding": outstanding})
+}
+
+// BackfillForcedBatchExcludedCompletion marks the completion batcher's
+// force guard: a forced (drain/terminal) durable batch excluding an
+// appended completion would let saveBatchCursor advance the listRepos
+// cursor past non-durable events — a permanent silent archive gap.
+func BackfillForcedBatchExcludedCompletion(did string, lastSeq, nextSeq uint64) {
+	assert.Unreachable("a forced durable batch excluded an appended backfill completion",
+		map[string]any{"did": did, "last_seq": lastSeq, "next_seq": nextSeq})
+}
+
+// RuntimeGoroutinePanicked is the choke point inside goroutineRoot's
+// recover block: one line converts every errgroup-goroutine panic —
+// including sites not individually instrumented and future ones —
+// into a named property, immune to the exit-0 race. The stack is
+// truncated so a pathological trace cannot bloat the emission.
+func RuntimeGoroutinePanicked(goroutine string, recovered any, stack []byte) {
+	const maxStack = 4096
+	if len(stack) > maxStack {
+		stack = stack[:maxStack]
+	}
+	assert.Unreachable("a jetstream runtime goroutine panicked",
+		map[string]any{"goroutine": goroutine, "panic": fmt.Sprint(recovered), "stack": string(stack)})
+}
+
+// ColdReplayNoProgress marks the cold-replay no-progress guard
+// (internal/subscribe/replay.go): its error is returned to ONE
+// subscriber connection and dies there — no metric, no fatal
+// escalation — so without this probe Antithesis structurally cannot
+// see it fire (Q15).
+func ColdReplayNoProgress(current, stopSeq uint64) {
+	assert.Unreachable("cold replay made no progress inside a resident window",
+		map[string]any{"current": current, "stop_seq": stopSeq})
+}
+
+// DropCounted is the Q16 non-vacuity floor: it fires whenever any
+// registered (populated) drop-counter cell increments, proving the
+// ingest validation gate ran — without it, a passing missing_block
+// Unreachable is indistinguishable from the gate never running.
+func DropCounted() {
+	assert.Reachable("a backfill or live record drop was counted", nil)
+}
+
+// BackfillDropMissingBlock marks the structurally-empty (backfill,
+// missing_block) drop-counter cell (Q16: fail-loud on missing backfill
+// blocks is intended; tolerance is scoped to live diff CARs). Placed
+// at the counter choke point so any future call site in any package
+// trips it automatically.
+func BackfillDropMissingBlock(n int) {
+	assert.Unreachable("a backfill record drop was counted as missing_block",
+		map[string]any{"count": n})
 }

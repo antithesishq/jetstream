@@ -4,6 +4,8 @@ import (
 	"fmt"
 
 	"github.com/prometheus/client_golang/prometheus"
+
+	"github.com/bluesky-social/jetstream/internal/dst"
 )
 
 // DropSource labels which ingest path dropped an upstream record:
@@ -124,6 +126,17 @@ func (m *DropMetrics) AddDropped(source DropSource, reason DropReason, n int) {
 	if m == nil || n <= 0 {
 		return
 	}
+	// Q16 tripwire at the counter choke point: the (backfill,
+	// missing_block) cell is structurally empty and deliberately so —
+	// missing backfill blocks fail loud; tolerance is scoped to live
+	// diff CARs. Any future call site in any package trips this.
+	if source == DropSourceBackfill && reason == DropReasonMissingBlock {
+		dst.BackfillDropMissingBlock(n)
+	}
+	// Q16 non-vacuity floor: a fired drop counter proves the
+	// validation gate ran at all, which is what keeps the
+	// missing_block Unreachable above from passing vacuously.
+	dst.DropCounted()
 	c, ok := m.bound[source][reason]
 	if !ok {
 		panic(fmt.Sprintf("ingest: unregistered drop metric pair (%q, %q)", source, reason))

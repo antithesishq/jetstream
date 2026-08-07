@@ -7,6 +7,8 @@ import (
 	"io"
 
 	"github.com/cockroachdb/pebble/vfs"
+
+	"github.com/bluesky-social/jetstream/internal/dst"
 )
 
 const (
@@ -640,13 +642,21 @@ func (w *Writer) commitPreparedFlushLocked(prepared *PreparedBlock, wire []byte)
 	if prepared == nil {
 		return nil
 	}
+	// The dst probes fire ALONGSIDE the returned errors (Q15): the
+	// errors stay authoritative and reliably loud (they escalate to a
+	// persistence shutdown), but in a test report that shutdown is
+	// indistinguishable from a disk fault — the probe names the
+	// ordering violation.
 	if prepared.owner != w {
+		dst.PreparedBlockForeignOwner()
 		return fmt.Errorf("segment: prepared block belongs to a different writer")
 	}
 	if prepared.committed {
+		dst.PreparedBlockDoubleCommit()
 		return fmt.Errorf("segment: prepared block already committed")
 	}
 	if prepared.id != w.nextPreparedCommitID {
+		dst.PreparedBlockOrderViolation(prepared.id, w.nextPreparedCommitID)
 		return fmt.Errorf("segment: prepared block order violation: got %d, want %d",
 			prepared.id, w.nextPreparedCommitID)
 	}

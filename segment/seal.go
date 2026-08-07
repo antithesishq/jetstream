@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/jcalabro/gloom"
+
+	"github.com/bluesky-social/jetstream/internal/dst"
 )
 
 // SealResult is returned by Writer.Seal so the caller (orchestrator)
@@ -60,6 +62,10 @@ func (w *Writer) Seal() (SealResult, error) {
 		return SealResult{}, w.stickyErr
 	}
 	if w.preparedOutstanding > 0 {
+		// Probe alongside the error (Q15): rotateIfFull's drainMu +
+		// asyncJobs.Wait protocol exists to make this precondition hold
+		// at rotation; the probe names its failure in a report.
+		dst.SealWithOutstandingPrepared(w.preparedOutstanding)
 		return SealResult{}, fmt.Errorf("segment: seal with %d uncommitted prepared block(s)", w.preparedOutstanding)
 	}
 	// Capture start *after* the closed/stickyErr early-returns so the

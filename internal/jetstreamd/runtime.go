@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/bluesky-social/jetstream/internal/dst"
 	identcache "github.com/bluesky-social/jetstream/internal/identity"
 	"github.com/bluesky-social/jetstream/internal/importer"
 	"github.com/bluesky-social/jetstream/internal/ingest"
@@ -699,16 +700,22 @@ func (r *Runtime) goroutineRoot(name string, fn func() error) func() error {
 				if r != nil && r.logger != nil {
 					logger = r.logger
 				}
+				stack := debug.Stack()
 				logger.Error("panic in runtime goroutine",
 					"goroutine", name,
 					"panic", fmt.Sprint(rec),
 					"panic_type", fmt.Sprintf("%T", rec),
-					"stack", string(debug.Stack()),
+					"stack", string(stack),
 					"go_version", runtime.Version(),
 					"version", info.Version,
 					"commit", info.Commit,
 					"built", info.Date,
 				)
+				// Choke-point probe (Q15): the re-panic below races the
+				// process exit status (the exit-0 race), so this
+				// synchronously emitted assertion is the only race-immune
+				// evidence that an errgroup goroutine panicked.
+				dst.RuntimeGoroutinePanicked(name, rec, stack)
 				panic(rec)
 			}
 		}()

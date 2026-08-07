@@ -277,6 +277,22 @@ func runSubscribe() {
 		return
 	}
 
+	// Paired same-floor cursor comparison (cursor-policy completion):
+	// ONE below-floor K must be silently clamped on the v1 wire and
+	// refused with a floor-carrying 400 on v2. Only meaningful once the
+	// floor has advanced past 1 (Profile B); under Profile A the probe
+	// never fires and the draw falls through to the normal menu. The
+	// process start time is read BEFORE the floor probe: the floor can
+	// regress across a crash-recovery (Q9 nextSeq regression), so a
+	// restart between the probe and the v1 read voids the comparison.
+	if pick([]int{0, 1, 2, 3, 4, 5, 6, 7}) == 0 {
+		startTS, startOK := scrapeProcessStart(ctx)
+		if floor := probeFloor(ctx, base); floor > 1 {
+			runPairedCursorProbe(ctx, base, floor, startTS, startOK)
+			return
+		}
+	}
+
 	v2 := pick([]bool{true, false})
 	endpoint := "/subscribe"
 	if v2 {
@@ -422,8 +438,7 @@ func runSubscribe() {
 	if v2 && res.status == http.StatusBadRequest && strings.Contains(res.body, "cursor too old") {
 		// The rejection body must carry the floor so the client can
 		// re-backfill from its last seq.
-		assert.Always(strings.Contains(res.body, "floor"),
-			"a v2 cursor-too-old rejection carries the lookback floor", details)
+		assertFloorCarried(res.body, details)
 		return
 	}
 	if res.err != nil || res.conn == nil {
@@ -496,7 +511,23 @@ func runSubscribe() {
 			payload = decoded
 		}
 		var ev wireEvent
-		if json.Unmarshal(payload, &ev) != nil || ev.Cursor == 0 {
+		if json.Unmarshal(payload, &ev) != nil {
+			continue
+		}
+		if !v2 && ev.Kind != "" {
+			// did-marker clause: the server skips resync replacements
+			// and #sync markers for v1 parity (errSkipEvent), so a
+			// sync-kind frame must never reach a v1 wire.
+			assert.Always(ev.Kind != "sync",
+				"no sync-kind frame is ever delivered on the v1 wire",
+				map[string]any{"kind": ev.Kind, "cursor": ev.Cursor})
+		}
+		if (filterMode == "exact" || filterMode == "prefix") &&
+			(ev.Kind == "account" || ev.Kind == "identity") {
+			// DID-level markers must pass collection filters.
+			assert.Reachable("a collection-filtered subscriber received a DID-level marker", nil)
+		}
+		if ev.Cursor == 0 {
 			continue
 		}
 		if first == 0 {
@@ -507,7 +538,16 @@ func runSubscribe() {
 			}
 		}
 		if prev != 0 {
-			assert.AlwaysGreaterThanOrEqualTo(ev.Cursor, prev,
+			// Strictly increasing, not merely non-decreasing: ReadFrom
+			// returns entries with Seq >= cursor in seq order and always
+			// advances the resume cursor past the last delivered seq
+			// (tail.go ReadFrom, replay.go "resumes contiguously"), and
+			// the handler disconnects on any non-advancing read — so a
+			// duplicate seq within one connection always indicates a
+			// serve regression, including across the replay->live
+			// handoff. The message predates the upgrade and is kept
+			// stable for cross-run comparison.
+			assert.AlwaysGreaterThan(ev.Cursor, prev,
 				"subscribe frames arrive with non-decreasing seq within a connection", details)
 		}
 		prev = ev.Cursor
@@ -587,6 +627,116 @@ func probeDIDs(ctx context.Context, base string) []string {
 		dids = append(dids, ev.DID)
 	}
 	return dids
+}
+
+// assertFloorCarried owns the floor-carry contract for every v2
+// cursor-too-old rejection this driver observes (single call site so
+// the message stays unique; both the menu path and the paired-cursor
+// probe route through it).
+func assertFloorCarried(body string, details map[string]any) {
+	assert.Always(strings.Contains(body, "floor"),
+		"a v2 cursor-too-old rejection carries the lookback floor", details)
+}
+
+// serverDebugBase is the SUT debug listener as seen from the workload
+// container; the paired-cursor restart detector reads
+// process_start_time_seconds from it.
+const serverDebugBase = "http://jetstream-server:6060"
+
+// scrapeProcessStart reads the SUT's process_start_time_seconds — a
+// cheap cross-container restart detector, no shared files needed.
+func scrapeProcessStart(ctx context.Context) (float64, bool) {
+	expo, ok := scrapeMetrics(ctx, serverDebugBase)
+	if !ok {
+		return 0, false
+	}
+	return metricValue(expo, "process_start_time_seconds")
+}
+
+// runPairedCursorProbe drives the v1-clamps / v2-rejects asymmetry
+// with one below-floor K against both endpoints. The floor was learned
+// from a v2 rejection BEFORE these connects; within one process
+// lifetime the floor only advances, so first-delivered >= floor is
+// race-safe wire-clamp evidence — but a crash-recovery can regress it
+// (Q9), so the assert is skipped when process_start_time_seconds
+// changed (or could not be read) across the probe.
+func runPairedCursorProbe(ctx context.Context, base string, floor uint64, startTS float64, startOK bool) {
+	k := floor / 2
+	if k < 1 {
+		k = 1
+	}
+	details := map[string]any{"k": k, "floor": floor}
+	logf("paired-cursor: floor=%d k=%d", floor, k)
+
+	// v1: the below-floor cursor is silently clamped; the wire evidence
+	// is the first delivered seq landing at or above the floor. (The
+	// refusal contract — never a 400 — is owned by the menu path.)
+	res := dial(ctx, fmt.Sprintf("%s/subscribe?cursor=%d", base, k))
+	if res.err != nil || res.conn == nil {
+		logf("paired-cursor: v1 connect failed status=%d (transient): %v", res.status, res.err)
+	} else {
+		first := readFirstSeq(ctx, res.conn)
+		_ = res.conn.Close(websocket.StatusNormalClosure, "done")
+		endTS, endOK := scrapeProcessStart(ctx)
+		switch {
+		case first == 0:
+			logf("paired-cursor: v1 delivered no event (transient)")
+		case !startOK || !endOK || endTS != startTS:
+			// Q9 guard: a restart between the floor probe and this read
+			// can regress the floor, voiding the comparison.
+			logf("paired-cursor: restart detected or start-time scrape failed (startOK=%v endOK=%v); skipping the wire-clamp assert",
+				startOK, endOK)
+		default:
+			assert.AlwaysGreaterThanOrEqualTo(first, floor,
+				"a below-floor v1 cursor is clamped on the wire to at or above the floor", details)
+		}
+	}
+
+	// v2: the same K must be refused with cursor-too-old carrying the
+	// floor (the floor-carry assert is shared with the menu path). An
+	// ACCEPTED below-floor connect is a violation unless the floor
+	// genuinely moved to or below K in the meantime (fresh re-probe).
+	res2 := dial(ctx, fmt.Sprintf("%s/subscribe-v2?cursor=%d", base, k))
+	accepted := res2.conn != nil
+	if accepted {
+		_ = res2.conn.Close(websocket.StatusNormalClosure, "done")
+	}
+	refused := !accepted && res2.status == http.StatusBadRequest && strings.Contains(res2.body, "cursor too old")
+	if accepted || refused {
+		var freshFloor uint64
+		if accepted {
+			freshFloor = probeFloor(ctx, base)
+		}
+		assert.Always(refused || freshFloor <= k,
+			"a v2 connect below the lookback floor is refused with cursor-too-old",
+			map[string]any{"k": k, "floor": floor, "fresh_floor": freshFloor, "accepted": accepted})
+	}
+	switch {
+	case refused:
+		assertFloorCarried(res2.body, map[string]any{"k": k, "floor": floor, "body": res2.body})
+	case accepted:
+		logf("paired-cursor: v2 accepted below-floor cursor %d; judged against a fresh floor probe", k)
+	default:
+		logf("paired-cursor: v2 connect not a too-old rejection status=%d (transient): %v", res2.status, res2.err)
+	}
+}
+
+// readFirstSeq reads frames until one carries a cursor, bounded.
+// Returns 0 on any failure (transient).
+func readFirstSeq(ctx context.Context, conn *websocket.Conn) uint64 {
+	conn.SetReadLimit(1 << 24)
+	rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	for {
+		_, data, err := conn.Read(rctx)
+		if err != nil {
+			return 0
+		}
+		var ev wireEvent
+		if json.Unmarshal(data, &ev) == nil && ev.Cursor != 0 {
+			return ev.Cursor
+		}
+	}
 }
 
 // ── backfill driver ───────────────────────────────────────────────────
@@ -703,70 +853,67 @@ func runBackfill() {
 // The thick client's striped downloads are always ranged, so without
 // this command the getSegment whole-file path stays unreached.
 func runEgress() {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 	base := serverBase()
 
-	resp, err := http.Get(base + "/xrpc/network.bsky.jetstream.listSegments")
+	segs, err := listAdvertisedSegments(ctx, base)
 	if err != nil {
 		logf("egress: listSegments failed (transient): %v", err)
 		return
 	}
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<22))
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		logf("egress: listSegments status=%d (transient)", resp.StatusCode)
-		return
-	}
-	var listing struct {
-		Segments []struct {
-			Name string `json:"name"`
-		} `json:"segments"`
-	}
-	if uerr := json.Unmarshal(body, &listing); uerr != nil || len(listing.Segments) == 0 {
+	if len(segs) == 0 {
 		logf("egress: no sealed segments listed yet")
 		return
 	}
 	assert.Reachable("egress driver listed sealed segments", nil)
 
-	name := pick(listing.Segments).Name
-	ranged := pick([]bool{false, false, true})
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
-		base+"/xrpc/network.bsky.jetstream.getSegment?name="+name, nil)
-	if err != nil {
-		return
-	}
-	if ranged {
-		// Menu axis: range boundaries — first byte, first KiB, a tail
-		// from a mid offset.
-		req.Header.Set("Range", pick([]string{"bytes=0-0", "bytes=0-1023", "bytes=4096-"}))
-	}
-	dresp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		logf("egress: getSegment failed (transient): %v", err)
-		return
-	}
-	var n int64
-	var bodyHead string
-	if dresp.StatusCode == http.StatusOK || dresp.StatusCode == http.StatusPartialContent {
-		n, _ = io.Copy(io.Discard, dresp.Body)
+	seg := pick(segs)
+	name := seg.Name
+	// Menu axis: whole-file download, single byte range, or the
+	// two-part If-Range stitch (the server-side range contract).
+	mode := pick([]string{"whole", "whole", "ranged", "twopart", "twopart"})
+	if mode == "twopart" {
+		runRangeContract(ctx, base, seg)
 	} else {
-		b, _ := io.ReadAll(io.LimitReader(dresp.Body, 4096))
-		bodyHead = string(b)
-	}
-	_ = dresp.Body.Close()
-	logf("egress: getSegment name=%s ranged=%v status=%d bytes=%d", name, ranged, dresp.StatusCode, n)
-	// The listed→served status contract, judged from the thin-client
-	// vantage this property is specified for: fault-exposed, where the
-	// rename→refresh and restart windows are actually sampled (the
-	// quiet durability check samples the same contract only inside its
-	// fault-quiet span).
-	checkSegmentServable(ctx, base, name, dresp.StatusCode, bodyHead, nil)
-	if dresp.StatusCode == http.StatusOK && !ranged {
-		assert.Reachable("egress driver downloaded a whole segment", nil)
-	}
-	if dresp.StatusCode == http.StatusPartialContent {
-		assert.Reachable("egress driver downloaded a segment byte range", nil)
+		ranged := mode == "ranged"
+		req, rerr := http.NewRequestWithContext(ctx, http.MethodGet,
+			base+"/xrpc/network.bsky.jetstream.getSegment?name="+neturl.QueryEscape(name), nil)
+		if rerr != nil {
+			return
+		}
+		if ranged {
+			// Menu axis: range boundaries — first byte, first KiB, a tail
+			// from a mid offset.
+			req.Header.Set("Range", pick([]string{"bytes=0-0", "bytes=0-1023", "bytes=4096-"}))
+		}
+		dresp, derr := http.DefaultClient.Do(req)
+		if derr != nil {
+			logf("egress: getSegment failed (transient): %v", derr)
+			return
+		}
+		var n int64
+		var bodyHead string
+		if dresp.StatusCode == http.StatusOK || dresp.StatusCode == http.StatusPartialContent {
+			n, _ = io.Copy(io.Discard, dresp.Body)
+		} else {
+			b, _ := io.ReadAll(io.LimitReader(dresp.Body, 4096))
+			bodyHead = string(b)
+		}
+		_ = dresp.Body.Close()
+		logf("egress: getSegment name=%s ranged=%v status=%d bytes=%d", name, ranged, dresp.StatusCode, n)
+		// The listed→served status contract, judged from the thin-client
+		// vantage this property is specified for: fault-exposed, where the
+		// rename→refresh and restart windows are actually sampled (the
+		// quiet durability check samples the same contract only inside its
+		// fault-quiet span).
+		checkSegmentServable(ctx, base, name, dresp.StatusCode, bodyHead, nil)
+		if dresp.StatusCode == http.StatusOK && !ranged {
+			assert.Reachable("egress driver downloaded a whole segment", nil)
+		}
+		if dresp.StatusCode == http.StatusPartialContent {
+			assert.Reachable("egress driver downloaded a segment byte range", nil)
+		}
 	}
 
 	// Negative-path probes: an unadvertised segment name and a
@@ -789,6 +936,171 @@ func runEgress() {
 	}
 }
 
+// ── egress range contract ─────────────────────────────────────────────
+
+type rangeOutcome int
+
+const (
+	rangeDone rangeOutcome = iota
+	rangeRetrySmaller
+	rangeRestartFull
+)
+
+// rangeResponse captures one ranged getSegment response.
+type rangeResponse struct {
+	status   int
+	etag     string
+	body     []byte
+	bodyHead string
+	err      error
+}
+
+// fetchSegmentRange issues one Range request, optionally conditioned
+// with If-Range, and reads the body up to cap bytes on 200/206.
+func fetchSegmentRange(ctx context.Context, base, name, rangeSpec, ifRange string, bodyCap int64) rangeResponse {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
+		base+"/xrpc/network.bsky.jetstream.getSegment?name="+neturl.QueryEscape(name), nil)
+	if err != nil {
+		return rangeResponse{err: err}
+	}
+	req.Header.Set("Range", rangeSpec)
+	if ifRange != "" {
+		req.Header.Set("If-Range", ifRange)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return rangeResponse{err: err}
+	}
+	defer func() { _ = resp.Body.Close() }()
+	r := rangeResponse{status: resp.StatusCode, etag: resp.Header.Get("ETag")}
+	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusPartialContent {
+		data, rerr := io.ReadAll(io.LimitReader(resp.Body, bodyCap+1))
+		if rerr != nil {
+			return rangeResponse{status: resp.StatusCode, etag: r.etag, err: rerr}
+		}
+		if int64(len(data)) > bodyCap {
+			// Never silently truncate into the checksum comparison: an
+			// over-cap body is classified transient via the err field.
+			return rangeResponse{status: resp.StatusCode, etag: r.etag,
+				err: fmt.Errorf("range body exceeds the %d byte cap", bodyCap)}
+		}
+		r.body = data
+	} else {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		r.bodyHead = string(b)
+	}
+	return r
+}
+
+// runRangeContract checks the server-side range contract
+// (ranged-download-never-splices-generations): a resuming ranged
+// download conditioned on an ETag must never splice two file
+// generations. Part 0 captures the ETag; part 1 resumes with it as
+// If-Range. Exactly three outcomes are permitted on part 1 — a 206
+// under the same ETag (safe stitch), a 200 full body (generation
+// changed and ServeContent correctly ignored the Range), or a
+// transient refusal. A 206 whose ETag differs from the If-Range
+// condition is the violation. On a generation change the download
+// restarts once with a fresh full GET, judged only for servability.
+func runRangeContract(ctx context.Context, base string, seg advertisedSegment) {
+	p := seg.SizeBytes / 2
+	if p < 1 {
+		p = 1
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		switch rangeContractOnce(ctx, base, seg, p) {
+		case rangeDone:
+			return
+		case rangeRetrySmaller:
+			// 416: the split landed outside the current generation (a
+			// rewrite shrank the file mid-flight). One retry at the
+			// smallest split, then give up.
+			p = 1
+		case rangeRestartFull:
+			data, status, bodyHead, derr := downloadSegment(ctx, base, seg.Name, seg.SizeBytes*4+(1<<20))
+			_ = data
+			checkSegmentServable(ctx, base, seg.Name, status, bodyHead, derr)
+			logf("egress: range restart full GET %s status=%d", seg.Name, status)
+			return
+		}
+	}
+	logf("egress: range contract on %s gave up after a repeated 416", seg.Name)
+}
+
+func rangeContractOnce(ctx context.Context, base string, seg advertisedSegment, p int64) rangeOutcome {
+	bodyCap := seg.SizeBytes*4 + (1 << 20)
+	part0 := fetchSegmentRange(ctx, base, seg.Name, fmt.Sprintf("bytes=0-%d", p-1), "", bodyCap)
+	if sv := checkSegmentServable(ctx, base, seg.Name, part0.status, part0.bodyHead, part0.err); sv != serveOK {
+		logf("egress: range part 0 of %s not servable status=%d err=%v; skipping", seg.Name, part0.status, part0.err)
+		return rangeDone
+	}
+	if part0.status == http.StatusRequestedRangeNotSatisfiable {
+		return rangeRetrySmaller
+	}
+	if part0.status != http.StatusPartialContent || part0.etag == "" {
+		logf("egress: range part 0 of %s answered status=%d etag=%q; nothing to stitch", seg.Name, part0.status, part0.etag)
+		return rangeDone
+	}
+	etag := part0.etag
+
+	// Jittered inter-part gap: against a ~20s compaction cycle a
+	// milliseconds-apart pair would almost never observe a generation
+	// change, so the changed-generation arm would stay theoretical.
+	if gap := pick([]int{0, 5, 12, 25}); gap > 0 {
+		logf("egress: sleeping %ds between range parts", gap)
+		if !sleepCtx(ctx, time.Duration(gap)*time.Second) {
+			return rangeDone
+		}
+	}
+
+	part1 := fetchSegmentRange(ctx, base, seg.Name, fmt.Sprintf("bytes=%d-", p), etag, bodyCap)
+	if sv := checkSegmentServable(ctx, base, seg.Name, part1.status, part1.bodyHead, part1.err); sv != serveOK {
+		logf("egress: range part 1 of %s not servable status=%d err=%v; skipping", seg.Name, part1.status, part1.err)
+		return rangeDone
+	}
+	details := map[string]any{
+		"name": seg.Name, "split": p,
+		"part0_etag": etag, "part1_etag": part1.etag, "part1_status": part1.status,
+	}
+	if part1.status == http.StatusRequestedRangeNotSatisfiable {
+		return rangeRetrySmaller
+	}
+	if part1.status == http.StatusPartialContent {
+		// The one forbidden shape: a 206 crossing generations.
+		assert.Always(part1.etag == etag,
+			"a ranged getSegment response is never a 206 whose ETag differs from its If-Range condition", details)
+	}
+	if part1.status == http.StatusOK ||
+		(part1.status == http.StatusPartialContent && part1.etag != etag) {
+		// The generation changed under the download; the partial must
+		// be discarded and the download restarted.
+		assert.Reachable("a segment generation changed under an active ranged download", details)
+		return rangeRestartFull
+	}
+	if part1.status != http.StatusPartialContent {
+		return rangeDone
+	}
+
+	// Both parts are 206 under one ETag: reassemble and verify the
+	// bytes carry the checksum the ETag advertised. NOT a bare header
+	// parse — the checksum FIELD lives in part 0 and would agree with
+	// the ETag tautologically. sealedChecksumHex re-hashes the metadata
+	// region and decodes every block (segment.Open +
+	// VerifySealedMetadata), and the footer bytes come from part 1, so
+	// a same-ETag head/tail splice is caught.
+	assembled := append(append([]byte(nil), part0.body...), part1.body...)
+	wantChecksum := strings.Trim(etag, `"`)
+	gotChecksum, herr := sealedChecksumHex(assembled)
+	details["assembled_bytes"] = len(assembled)
+	details["parse_err"] = fmt.Sprint(herr)
+	details["assembled_checksum"] = gotChecksum
+	assert.Always(herr == nil && gotChecksum == wantChecksum,
+		"a reassembled ranged download parses with the checksum its ETag advertised", details)
+	logf("egress: two-part stitch of %s split=%d etag=%s checksum_ok=%v",
+		seg.Name, p, etag, herr == nil && gotChecksum == wantChecksum)
+	return rangeDone
+}
+
 // ── quiet windows and the kill ledger ─────────────────────────────────
 
 // Same-container coordination files for the anytime_ commands that run
@@ -796,9 +1108,10 @@ func runEgress() {
 // volume) keeps the fault domains decoupled: only commands in this
 // container read or write it.
 const (
-	harnessDir     = "/var/antithesis-harness"
-	quietUntilPath = harnessDir + "/quiet-until"
-	killLedgerPath = harnessDir + "/kill-ledger.jsonl"
+	harnessDir          = "/var/antithesis-harness"
+	quietUntilPath      = harnessDir + "/quiet-until"
+	killLedgerPath      = harnessDir + "/kill-ledger.jsonl"
+	ingestWatermarkPath = harnessDir + "/ingest-watermark"
 )
 
 // requestQuietWindow asks the Antithesis platform to pause fault
@@ -828,18 +1141,18 @@ func requestQuietWindow(ctx context.Context, seconds int64) (requested, proceed 
 	return true, true
 }
 
-// writeQuietMarker atomically publishes the kill-suppression marker
-// (temp file + rename in the same directory), so a concurrent
-// anytime_kill_jetstream never reads a partially written value.
-func writeQuietMarker(untilUnix int64) error {
+// writeHarnessFile atomically publishes a coordination file (temp file
+// + rename in the same directory), so a concurrent reader never sees a
+// partially written value.
+func writeHarnessFile(path string, data []byte) error {
 	if err := os.MkdirAll(harnessDir, 0o755); err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(harnessDir, "quiet-until-*")
+	tmp, err := os.CreateTemp(harnessDir, filepath.Base(path)+"-*")
 	if err != nil {
 		return err
 	}
-	if _, werr := fmt.Fprintf(tmp, "%d", untilUnix); werr != nil {
+	if _, werr := tmp.Write(data); werr != nil {
 		_ = tmp.Close()
 		_ = os.Remove(tmp.Name())
 		return werr
@@ -848,7 +1161,44 @@ func writeQuietMarker(untilUnix int64) error {
 		_ = os.Remove(tmp.Name())
 		return cerr
 	}
-	return os.Rename(tmp.Name(), quietUntilPath)
+	return os.Rename(tmp.Name(), path)
+}
+
+// writeQuietMarker atomically publishes the kill-suppression marker so
+// a concurrent anytime_kill_jetstream never reads a partial value.
+func writeQuietMarker(untilUnix int64) error {
+	return writeHarnessFile(quietUntilPath, fmt.Appendf(nil, "%d", untilUnix))
+}
+
+// ingestWatermark is the persisted last-observed ingest position:
+// every quiet check that observes next_seq advancement rewrites it,
+// so a wedge can be judged across checks rather than inside one
+// protected span (fault residue outlives a single window).
+type ingestWatermark struct {
+	NextSeq uint64 `json:"next_seq"`
+	UnixTS  int64  `json:"unix_ts"`
+}
+
+func readIngestWatermark() (ingestWatermark, bool) {
+	b, err := os.ReadFile(ingestWatermarkPath)
+	if err != nil {
+		return ingestWatermark{}, false
+	}
+	var w ingestWatermark
+	if json.Unmarshal(b, &w) != nil || w.NextSeq == 0 || w.UnixTS == 0 {
+		return ingestWatermark{}, false
+	}
+	return w, true
+}
+
+func writeIngestWatermark(w ingestWatermark) {
+	b, err := json.Marshal(w)
+	if err == nil {
+		err = writeHarnessFile(ingestWatermarkPath, b)
+	}
+	if err != nil {
+		logf("durability: ingest watermark write failed: %v", err)
+	}
 }
 
 // quietUntilUnix reads the quiet-until marker. Returns 0 when the
@@ -896,11 +1246,20 @@ func appendKillLedger(rec killRecord) error {
 // ── DIY node fault ────────────────────────────────────────────────────
 
 // runKillJetstream is the anytime_ DIY node fault. It ships in the
-// jetstream container's test template (the supervised entrypoint
-// restarts the process, so the container survives) and signals the
-// jetstream process directly: mostly SIGKILL for the crash-recovery
-// arms, sometimes SIGTERM for the graceful-shutdown surface.
+// jetstream container's test template and signals the jetstream
+// process directly: mostly SIGKILL for the crash-recovery arms,
+// sometimes SIGTERM for the graceful-shutdown surface. jetstream is
+// the container's main process under `restart: always`, so a kill
+// exits the container (137 for SIGKILL, 0 for a clean SIGTERM — any
+// other code is flagged natively by Antithesis) and compose restarts
+// it; the container does not survive the signal, and neither does
+// this command process.
 func runKillJetstream() {
+	// WORKLOAD_FORCE_KILL_SIGNAL=TERM|KILL is a LOCAL-VERIFICATION
+	// override only (never set in the Antithesis compose): it bypasses
+	// the dice gate and forces the signal arm so both arms are testable
+	// deterministically. Quiet-window suppression stays active.
+	force := os.Getenv("WORKLOAD_FORCE_KILL_SIGNAL")
 	// Quiet-window suppression (correction C5): the durability check
 	// pauses platform faults, but this command is not a platform fault —
 	// without this check a self-inflicted restart inside the window
@@ -918,7 +1277,7 @@ func runKillJetstream() {
 	// SDK randomness brings the expected rate to the empirically-good
 	// level while leaving dense-kill timelines reachable and steerable
 	// by the explorer.
-	if pick([]int{0, 1, 2, 3}) != 0 {
+	if force == "" && pick([]int{0, 1, 2, 3}) != 0 {
 		logf("kill skipped this draw")
 		return
 	}
@@ -928,7 +1287,12 @@ func runKillJetstream() {
 		return
 	}
 	sig, name := syscall.SIGKILL, "SIGKILL"
-	if pick([]int{0, 0, 0, 1}) == 1 {
+	switch {
+	case force == "TERM":
+		sig, name = syscall.SIGTERM, "SIGTERM"
+	case force == "KILL":
+		// forced SIGKILL
+	case pick([]int{0, 0, 0, 1}) == 1:
 		sig, name = syscall.SIGTERM, "SIGTERM"
 	}
 	// Ledger, log, and probes all fire BEFORE the signal. jetstream is
@@ -950,6 +1314,73 @@ func runKillJetstream() {
 			logf("kill: %s pid %d failed: %v", name, pid, err)
 		}
 	}
+	if sig == syscall.SIGTERM {
+		// Only the TERM arm polls: the KILL arm (the dice-gated common
+		// path) returns immediately as before.
+		watchTermShutdownBudget(pids)
+	}
+}
+
+// watchTermShutdownBudget judges a SIGTERM'd jetstream against a
+// generous shutdown budget: 45s = 3x the worst-case graceful path
+// (5s shutdown-timeout + 10s client-drain-timeout defaults in
+// cmd/jetstream/main.go). Pause-safe by construction: it only ever
+// judges "observed still alive after the budget elapsed on this
+// checker's own clock" and never infers an exit time. On the pass
+// path the process exit stops the container (jetstream is the main
+// process under restart: always) and takes this checker with it
+// before the poll completes — so the assert usually fires only on the
+// violation side, and that asymmetry is intentional.
+func watchTermShutdownBudget(pids []int) {
+	const budget = 45 * time.Second
+	start := time.Now()
+	alive := true
+	for time.Since(start) < budget {
+		if !anyAlive(pids) {
+			alive = false
+			break
+		}
+		time.Sleep(time.Second)
+	}
+	assert.Always(!alive, "a SIGTERM'd jetstream exits within the shutdown budget",
+		map[string]any{
+			"elapsed_seconds": int(time.Since(start).Seconds()),
+			"budget_seconds":  int(budget / time.Second),
+			"pids":            pids,
+		})
+	if alive {
+		logf("kill: jetstream still alive %s after SIGTERM (budget exceeded)", time.Since(start))
+	} else {
+		logf("kill: jetstream exited %s after SIGTERM", time.Since(start))
+	}
+}
+
+// anyAlive reports whether any of the pids is still a live jetstream
+// process. It reads /proc/<pid>/stat rather than comm existence: a
+// zombie (state Z, exited but unreaped) must count as exited — the
+// process is done shutting down; reaping is the init process's job.
+// The comm match guards against pid reuse.
+func anyAlive(pids []int) bool {
+	for _, pid := range pids {
+		b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+		if err != nil {
+			continue
+		}
+		s := string(b)
+		open := strings.IndexByte(s, '(')
+		closeParen := strings.LastIndexByte(s, ')')
+		if open < 0 || closeParen < open {
+			continue
+		}
+		if s[open+1:closeParen] != "jetstream" {
+			continue // pid reused by another process
+		}
+		fields := strings.Fields(s[closeParen+1:])
+		if len(fields) > 0 && fields[0] != "Z" {
+			return true
+		}
+	}
+	return false
 }
 
 // findByComm returns the PIDs whose /proc comm equals name exactly.
@@ -1054,6 +1485,11 @@ func runQuietDurabilityCheck() {
 		return
 	}
 
+	// One same-scrape metrics correlation for
+	// cutover-completes-under-upstream-disruption; all counters come
+	// from a single scrape so their lifetimes match.
+	checkCutoverAfterDisruption(ctx)
+
 	// (c) Platform quiet window sized to the verification budget,
 	// requested only now so none of it is spent waiting on readiness;
 	// the marker is refreshed to cover the same span. protectedUntil is
@@ -1121,6 +1557,167 @@ func runQuietDurabilityCheck() {
 		}
 	}
 	logf("durability: verified %d/%d advertised segments", verified, len(segs))
+
+	// With the archive verified and quiet time remaining, run the
+	// liveness half of the check (the C6 three-wedge detector).
+	runQuietProgressChecks(ctx, protectedUntil)
+}
+
+// checkCutoverAfterDisruption evaluates the
+// cutover-completes-under-upstream-disruption Sometimes from one
+// /metrics scrape: this process completed a merging→steady_state
+// cutover AND had already experienced upstream disruption (backfill
+// failures or live reconnects). The disruption conjunct keeps it from
+// degenerating into Sometimes(true) on every healthy run.
+func checkCutoverAfterDisruption(ctx context.Context) {
+	exposition, ok := scrapeMetrics(ctx, localDebugBase)
+	if !ok {
+		logf("durability: metrics scrape for the cutover correlation failed (transient); skipping")
+		return
+	}
+	// A labeled counter series materializes on its first increment, so
+	// an absent series reads as zero.
+	transitions, _ := metricValue(exposition,
+		`jetstream_orchestrator_phase_transitions_total{from="merging",to="steady_state"}`)
+	reconnects, _ := metricValue(exposition, "jetstream_livestream_reconnects_total")
+	failed, _ := metricValue(exposition, "jetstream_backfill_failed_total")
+	retryFailed, _ := metricValue(exposition, "jetstream_backfill_failed_repo_retry_failed_total")
+	failures := failed + retryFailed
+	details := map[string]any{
+		"transitions": transitions, "reconnects": reconnects,
+		"backfill_failed": failed, "retry_failed": retryFailed,
+	}
+	assert.Sometimes(transitions >= 1 && (failures > 0 || reconnects > 0),
+		"a merge completed and cut over on a process that had experienced upstream disruption", details)
+	logf("durability: cutover correlation transitions=%v failures=%v reconnects=%v",
+		transitions, failures, reconnects)
+}
+
+// runQuietProgressChecks asserts forward progress across fault-quiet
+// protected spans. A quiet window does NOT clear fault residue: atmos
+// reconnect backoff runs to 30s on plain timers, an in-flight dial
+// with no timeout can hang on kernel SYN retransmits (~64s), and an
+// established connection's TCP retransmission timeout backs off
+// toward 120s — all longer than one protected span. So a single
+// window never judges a stall. Instead: poll next_seq inside the
+// window; on advancement, record the persisted watermark and run the
+// fresh-subscriber check; on a stall, judge against the watermark and
+// fire the violation only when the same seq has been frozen for more
+// than five minutes SPANNING quiet checks.
+func runQuietProgressChecks(ctx context.Context, protectedUntil time.Time) {
+	const spanSlack = 10 * time.Second
+	const frozenBudget = 5 * time.Minute
+
+	expo, ok := scrapeMetrics(ctx, localDebugBase)
+	if !ok {
+		logf("durability: initial next_seq scrape failed (transient); skipping progress checks")
+		return
+	}
+	first, fok := metricValue(expo, "jetstream_ingest_next_seq")
+	if !fok {
+		logf("durability: jetstream_ingest_next_seq absent (transient); skipping progress checks")
+		return
+	}
+	current := first
+	advanced := false
+	for time.Until(protectedUntil) > spanSlack {
+		if !sleepCtx(ctx, 3*time.Second) {
+			return
+		}
+		expo, ok = scrapeMetrics(ctx, localDebugBase)
+		if !ok {
+			continue
+		}
+		v, vok := metricValue(expo, "jetstream_ingest_next_seq")
+		if !vok {
+			continue
+		}
+		current = v
+		if current > first {
+			advanced = true
+			break
+		}
+	}
+
+	now := time.Now()
+	var frozenSeconds int64
+	if !advanced {
+		w, wok := readIngestWatermark()
+		if !wok || uint64(current) != w.NextSeq {
+			// No history for this seq: start (or restart) the freeze
+			// clock and exit clean — fault residue is the likely cause.
+			writeIngestWatermark(ingestWatermark{NextSeq: uint64(current), UnixTS: now.Unix()})
+			logf("durability: next_seq %v did not advance this window (possible fault residue); freeze clock reset", current)
+			return
+		}
+		frozenSeconds = now.Unix() - w.UnixTS
+		if frozenSeconds <= int64(frozenBudget.Seconds()) {
+			logf("durability: next_seq %v frozen for %ds (< %s; possible fault residue); exiting clean",
+				current, frozenSeconds, frozenBudget)
+			return
+		}
+	}
+	assert.Always(advanced,
+		"ingest next_seq never stays frozen for five minutes across fault-quiet windows",
+		map[string]any{"first": first, "current": current, "frozen_seconds": frozenSeconds})
+	if !advanced {
+		logf("durability: VIOLATION next_seq frozen at %v for %ds across quiet windows", current, frozenSeconds)
+		return
+	}
+	writeIngestWatermark(ingestWatermark{NextSeq: uint64(current), UnixTS: now.Unix()})
+	logf("durability: next_seq advanced %v -> %v inside the quiet window", first, current)
+	checkFreshSubscriberDelivery(ctx, protectedUntil)
+}
+
+// checkFreshSubscriberDelivery dials one fresh subscriber and requires
+// at least one event before the protected span ends. Runs only after
+// the ingest poll observed advancement in the same window (with a
+// stalled ingest there is nothing to deliver). Half the dials replay
+// from just above the lookback floor — the cold read path (block
+// cache; the Q14 wedge) that a live-tip dial never touches.
+// Transport-level dial failures are logged and skipped: the delivery
+// contract needs a connection first.
+func checkFreshSubscriberDelivery(ctx context.Context, protectedUntil time.Time) {
+	const minRunway = 15 * time.Second
+	runway := time.Until(protectedUntil)
+	if runway < minRunway {
+		logf("durability: only %s of protected span left; skipping the fresh-subscriber check", runway.Round(time.Second))
+		return
+	}
+	dctx, cancel := context.WithDeadline(ctx, protectedUntil)
+	defer cancel()
+
+	url := localAPIBase + "/subscribe-v2"
+	flavor := "live-tip"
+	if pick([]bool{true, false}) {
+		if floor := probeFloor(dctx, localAPIBase); floor > 1 {
+			url = fmt.Sprintf("%s/subscribe-v2?cursor=%d", localAPIBase, floor+1)
+			flavor = "cold-floor"
+		}
+	}
+	res := dial(dctx, url)
+	if res.err != nil || res.conn == nil {
+		logf("durability: fresh subscriber dial (%s) failed status=%d err=%v (transient); skipping", flavor, res.status, res.err)
+		return
+	}
+	defer res.conn.Close(websocket.StatusNormalClosure, "done")
+	res.conn.SetReadLimit(1 << 24)
+	got := false
+	for {
+		_, data, err := res.conn.Read(dctx)
+		if err != nil {
+			break
+		}
+		var ev wireEvent
+		if json.Unmarshal(data, &ev) == nil && ev.Cursor != 0 {
+			got = true
+			break
+		}
+	}
+	assert.Always(got,
+		"a fresh subscriber receives an event while ingest advances in a fault-quiet window",
+		map[string]any{"flavor": flavor, "runway_seconds": int(runway.Seconds())})
+	logf("durability: fresh subscriber (%s) delivered=%v", flavor, got)
 }
 
 // waitServerSteady polls until the debug listener answers /readyz and
@@ -1153,28 +1750,47 @@ func httpGetOK(ctx context.Context, url string) bool {
 // metricsPhaseSteady reports whether jetstream_orchestrator_phase is 3
 // (steady state) on the debug /metrics listener.
 func metricsPhaseSteady(ctx context.Context) bool {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, localDebugBase+"/metrics", nil)
-	if err != nil {
+	exposition, ok := scrapeMetrics(ctx, localDebugBase)
+	if !ok {
 		return false
+	}
+	v, ok := metricValue(exposition, "jetstream_orchestrator_phase")
+	return ok && v == 3
+}
+
+// scrapeMetrics fetches one /metrics exposition from a debug listener.
+func scrapeMetrics(ctx context.Context, debugBase string) (string, bool) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, debugBase+"/metrics", nil)
+	if err != nil {
+		return "", false
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return false
+		return "", false
 	}
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<22))
+	body, rerr := io.ReadAll(io.LimitReader(resp.Body, 1<<22))
 	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return false
+	if rerr != nil || resp.StatusCode != http.StatusOK {
+		return "", false
 	}
-	for line := range strings.Lines(string(body)) {
-		rest, ok := strings.CutPrefix(line, "jetstream_orchestrator_phase ")
+	return string(body), true
+}
+
+// metricValue returns the value of the exposition line whose name (and
+// label set, when present) equals series exactly.
+func metricValue(exposition, series string) (float64, bool) {
+	for line := range strings.Lines(exposition) {
+		rest, ok := strings.CutPrefix(line, series+" ")
 		if !ok {
 			continue
 		}
-		v, perr := strconv.ParseFloat(strings.TrimSpace(rest), 64)
-		return perr == nil && v == 3
+		v, err := strconv.ParseFloat(strings.TrimSpace(rest), 64)
+		if err != nil {
+			return 0, false
+		}
+		return v, true
 	}
-	return false
+	return 0, false
 }
 
 // listAdvertisedSegments pages through listSegments and returns every
@@ -1359,7 +1975,7 @@ func verifySegment(ctx context.Context, protectedUntil time.Time, adv advertised
 		if ctx.Err() != nil || !time.Now().Before(protectedUntil) {
 			return verifyTransient, map[string]any{"name": adv.Name, "reason": "protected span ended"}
 		}
-		data, status, bodyHead, err := downloadSegment(ctx, adv.Name, sizeCap())
+		data, status, bodyHead, err := downloadSegment(ctx, localAPIBase, adv.Name, sizeCap())
 		switch checkSegmentServable(ctx, localAPIBase, adv.Name, status, bodyHead, err) {
 		case serveTransient:
 			transientLeft--
@@ -1451,9 +2067,9 @@ func verifySegment(ctx context.Context, protectedUntil time.Time, adv advertised
 // silently truncated into the byte-level comparison. A non-200 status
 // is returned with its body head and a nil error; the caller
 // classifies it.
-func downloadSegment(ctx context.Context, name string, sizeCap int64) ([]byte, int, string, error) {
+func downloadSegment(ctx context.Context, base, name string, sizeCap int64) ([]byte, int, string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
-		localAPIBase+"/xrpc/network.bsky.jetstream.getSegment?name="+neturl.QueryEscape(name), nil)
+		base+"/xrpc/network.bsky.jetstream.getSegment?name="+neturl.QueryEscape(name), nil)
 	if err != nil {
 		return nil, 0, "", err
 	}

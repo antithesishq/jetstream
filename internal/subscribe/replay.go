@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sync/atomic"
 
+	"github.com/bluesky-social/jetstream/internal/dst"
 	"github.com/bluesky-social/jetstream/internal/ingest"
 	"github.com/bluesky-social/jetstream/internal/manifest"
 	"github.com/bluesky-social/jetstream/segment"
@@ -164,6 +165,12 @@ func WalkFromCursor(ctx context.Context, input WalkInput, emit func(*Entry) erro
 		if current == passStart {
 			noProgress++
 			if noProgress >= 2 {
+				// Probe alongside the error (Q15): this error is
+				// returned to one subscriber connection and dies there
+				// — no metric, no fatal escalation — so without the
+				// probe the failure is structurally invisible to a
+				// test report.
+				dst.ColdReplayNoProgress(current, input.StopSeq)
 				return fmt.Errorf("subscribe: cold replay made no progress at seq %d "+
 					"before readable-log floor %d (rotation seam invariant violated)",
 					current, input.StopSeq)

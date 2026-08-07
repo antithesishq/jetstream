@@ -9,6 +9,8 @@ import (
 	"github.com/cockroachdb/pebble"
 	"github.com/jcalabro/atmos"
 	"github.com/jcalabro/atmos/repo"
+
+	"github.com/bluesky-social/jetstream/internal/dst"
 )
 
 type completionBatcher struct {
@@ -108,6 +110,10 @@ func (b *completionBatcher) StageDurable(ctx context.Context, batch *pebble.Batc
 		if force {
 			b.mu.Unlock()
 			b.metrics.incCompletionStageErrors()
+			// Probe alongside the error (Q15's highest-value single
+			// site): continuing here is exactly the silent-archive-gap
+			// failure the guard's comment names.
+			dst.BackfillForcedBatchExcludedCompletion(string(completion.did), completion.watermark.lastSeq, nextSeq)
 			return nil, nil, fmt.Errorf(
 				"backfill: forced durable batch at seq %d excludes appended completion %s with lastSeq %d (events not durable)",
 				nextSeq, completion.did, completion.watermark.lastSeq)

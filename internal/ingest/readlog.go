@@ -111,6 +111,7 @@ func (l *ReadableLog) append(ev *segment.Event) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if ev.Seq != l.tipSeq {
+		dst.ReadLogAppendSeqMismatch(ev.Seq, l.tipSeq)
 		panic(fmt.Sprintf("ingest: readable log append seq %d, want %d", ev.Seq, l.tipSeq))
 	}
 	l.entries = append(l.entries, entry)
@@ -140,9 +141,11 @@ func (l *ReadableLog) advanceDurable(nextSeq uint64) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if nextSeq < l.durable {
+		dst.ReadLogDurableRegressed(l.durable, nextSeq)
 		panic(fmt.Sprintf("ingest: readable log durable regression %d -> %d", l.durable, nextSeq))
 	}
 	if nextSeq > l.tipSeq {
+		dst.ReadLogDurableBeyondTip(nextSeq, l.tipSeq)
 		panic(fmt.Sprintf("ingest: readable log durable %d beyond tip %d", nextSeq, l.tipSeq))
 	}
 	// Entries with Seq in [old durable, nextSeq) transition from pinned to
@@ -199,6 +202,10 @@ func (l *ReadableLog) ReadFrom(cursor uint64, max int) (entries []*ReadLogEntry,
 	if cursor >= l.baseSeq && cursor < l.tipSeq {
 		idx := cursor - l.baseSeq
 		if idx >= uint64(len(l.entries)) {
+			// This panic lands in a net/http handler goroutine and is
+			// swallowed by the stdlib recover; the probe is its only
+			// externally visible signal (Q15).
+			dst.ReadLogNonDenseWindow(idx, uint64(len(l.entries)), l.baseSeq, l.tipSeq)
 			panic(fmt.Sprintf("ingest: readable log corrupt index %d len %d base %d tip %d", idx, len(l.entries), l.baseSeq, l.tipSeq))
 		}
 		out := l.entries[idx:]

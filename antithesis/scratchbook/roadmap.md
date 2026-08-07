@@ -98,6 +98,86 @@ hypothesis table must account for both (reconnect probe: possible but
 rare via packet-drop-induced client timeouts; more fault budget
 available than in this gate run).
 
+## Stage 1.5 — Low-hanging fruit from the research gap analysis
+
+Scope: the scout-ranked items that ride existing machinery (2026-08-07
+analysis). No new containers, no new binaries, no SUT changes beyond
+`internal/dst` probe lines.
+
+**Build**
+1. Q15 tripwire probes (~10 one-line `Unreachable` dst calls at the
+   named guard sites: readlog append-seq/durable-regression/
+   durable-beyond-tip/non-dense-window, sealed-writer prepared-block
+   trio, sealer, completion batcher, goroutineRoot panic recover, and
+   the Q16 backfill missing-block AddDropped arm). Alongside — never
+   replacing — the existing guards; skip readlog.go:176 and the
+   patch.go guards per Q15.
+2. Egress If-Range/ETag range contract (`ranged-download-never-
+   splices-generations`): two-part ranged download with captured ETag
+   + If-Range, splice Always, reassembly-checksum Always, and the
+   generation-changed Sometimes.
+3. Quiet-check additions (`ingest-watermark-bounded-progress`):
+   next_seq must advance across the quiet window (Always), plus one
+   fresh /subscribe-v2 dial that must deliver ≥1 event within a bound
+   (the C6 three-wedge detector).
+4. `cutover-completes-under-upstream-disruption` Sometimes via one
+   same-scrape metrics correlation.
+5. Cursor-policy completion: paired same-floor v1-clamp (WIRE
+   evidence: first delivered seq ≥ floor-at-probe) vs v2-reject at the
+   same K.
+6. did-marker clauses: Always "no sync-kind frame on the v1 wire";
+   Sometimes "collection-filtered subscriber received a DID-level
+   marker".
+7. SIGTERM shutdown-budget check in the kill command: violation ONLY
+   when the process is observed alive after a generous budget
+   (pause-safe; if it exits in time the container death takes the
+   checker with it, which is the pass path).
+8. Conditional: upgrade the v2-with-cursor session assert from
+   non-decreasing to strictly-increasing — only after checking the
+   v2-replay evidence file for a replay→live handoff duplicate caveat.
+
+**Gate run (60 min) — binary criteria** (rewritten after review; the
+reviewers' NO-GO items are addressed in the implementation)
+- All new `Unreachable`s stay unreached: the 11 Q15/Q16 tripwires plus
+  "cold replay made no progress inside a resident window". Silence is
+  the deliverable.
+- Evaluated at least once with no counterexamples (Always):
+  - "a ranged getSegment response is never a 206 whose ETag differs
+    from its If-Range condition"
+  - "a reassembled ranged download parses with the checksum its ETag
+    advertised" (full sealed verification, not the header field)
+  - "no sync-kind frame is ever delivered on the v1 wire"
+  - "ingest next_seq never stays frozen for five minutes across
+    fault-quiet windows" (evaluates true on every in-window
+    advancement; the violation branch needs a >5-min freeze within one
+    timeline — expected rare or absent, that is fine)
+  - "a fresh subscriber receives an event while ingest advances in a
+    fault-quiet window"
+  - "a below-floor v1 cursor is clamped on the wire to at or above the
+    floor" (restart-guarded; skips do not count as evaluations)
+  - "a v2 connect below the lookback floor is refused with
+    cursor-too-old"
+- No counterexamples (evaluation NOT required — the pass path kills
+  the checker with the container): "a SIGTERM'd jetstream exits within
+  the shutdown budget". A counterexample whose moment shows a
+  thread-pause overlapping the drain triages as environmental.
+- Reached at least once: cutover-under-disruption Sometimes,
+  marker-delivery Reachable, backfill recoverable-error Reachable.
+- Report-only (NOT pass criteria): generation-changed-under-download
+  Sometimes (real window now exists via the jittered inter-part
+  sleep — reached locally); backfill fatal-error Reachable;
+  "a backfill or live record drop was counted" Reachable.
+- First run under `restart: always` — pre-registered triage rules:
+  - Kill exits are 0/137 and ignored. **A SIGTERM followed by a
+    nonzero container exit is a FINDING (shutdown-path error leakage),
+    not a gate void** — triage the unwind error. A ~sub-hourly exit
+    143 (TERM landing in the pre-notify startup window) is known and
+    benign.
+  - Expected command-failure noise (not failures): the TERM watcher
+    and kill command dying with the container on the pass path;
+    a durability check occasionally killed by the marker race.
+- Baseline holds.
+
 ## Stage 2 — Dictionary rotation (Q19)
 
 **Build**
