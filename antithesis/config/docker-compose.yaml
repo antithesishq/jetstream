@@ -12,8 +12,12 @@
 # which disables the #262 crash-recovery path). Cursor lookback stays at
 # the shipped 36h default (profile A).
 #
-# No `restart:` anywhere — a compose-level restart would nullify Antithesis
-# node-kill faults. No shared volumes — they couple fault domains.
+# The jetstream service deliberately sets `restart: always` (Antithesis
+# guidance): container exit codes 0 (clean SIGTERM shutdown) and 137
+# (SIGKILL) are ignored by the platform, and ANY OTHER exit code is
+# flagged by "No unexpected container exits" — so a panic or crash-loud
+# failure surfaces natively while the DIY kill fault stays invisible.
+# No shared volumes — they couple fault domains.
 
 name: jetstream
 
@@ -62,9 +66,13 @@ services:
       dockerfile: antithesis/Dockerfile
       target: server
     image: jetstream-server:latest
-    # Supervised: anytime_kill_jetstream signals the process and the
-    # supervisor restarts it (DIY node fault; no restart: policy).
-    command: ["jetstream-supervise"]
+    # jetstream is the container's main process. anytime_kill_jetstream
+    # signals it directly (DIY node fault): SIGKILL -> exit 137,
+    # graceful SIGTERM -> exit 0, both ignored by Antithesis; any other
+    # exit code is a real failure and is flagged. restart: always
+    # brings the container back with /data intact (crash recovery).
+    command: ["jetstream", "serve"]
+    restart: always
     depends_on:
       simulator:
         condition: service_healthy

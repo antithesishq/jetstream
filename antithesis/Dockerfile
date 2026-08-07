@@ -70,21 +70,20 @@ EXPOSE 8080 6060 7777
 # (`jetstream serve` or `simulator serve`).
 
 # ──────────────────────────────────────────────────────────────────────
-# The jetstream service image: runtime plus the supervised entrypoint
-# and the in-container anytime_ commands. The kill and quiet-durability
-# commands run IN this container (test commands execute in their source
-# container): that keeps their coordination — the quiet-until marker
-# that suppresses kills and the kill ledger — on the same-container
-# filesystem under /var/antithesis-harness, avoiding a shared volume
-# that would couple fault domains. The supervisor restarts the killed
-# process so the container survives. The simulator keeps the bare
-# runtime stage and carries no template.
+# The jetstream service image: runtime plus the in-container anytime_
+# commands. The kill and quiet-durability commands run IN this
+# container (test commands execute in their source container): that
+# keeps their coordination — the quiet-until marker that suppresses
+# kills and the kill ledger — on the same-container filesystem under
+# /var/antithesis-harness, avoiding a shared volume that would couple
+# fault domains. jetstream runs as the container's main process; the
+# compose `restart: always` policy restarts the container after a kill
+# (exit 0/137 are ignored by Antithesis, anything else is flagged).
+# The simulator keeps the bare runtime stage and carries no template.
 FROM runtime AS server
 
-COPY antithesis/server/jetstream-supervise.sh /usr/local/bin/jetstream-supervise
 COPY --from=build /out/jetstream-workload /opt/antithesis/test/v1/main/helper_workload
-RUN chmod +x /usr/local/bin/jetstream-supervise && \
-    mkdir -p /var/antithesis-harness && \
+RUN mkdir -p /var/antithesis-harness && \
     ln -s helper_workload /opt/antithesis/test/v1/main/anytime_kill_jetstream && \
     ln -s helper_workload /opt/antithesis/test/v1/main/anytime_quiet_durability_check
 

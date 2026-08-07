@@ -15,6 +15,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -639,11 +640,29 @@ func runBackfill() {
 	}
 	defer func() { _ = client.Close() }()
 
-	var prev, batches, events uint64
+	var prev, batches, events, recoverable, fatal uint64
 	for batch, berr := range client.Events(ctx) {
 		if berr != nil {
-			// Transient under fault injection; the client retries
-			// internally and iteration continues.
+			// Never swallow silently: the recoverable class includes
+			// per-frame decode failures — the documented worst-case
+			// symptom of a server serving undecodable data — and the
+			// fatal class ends the stream. Both are surfaced as
+			// reachability signals and logged (bounded); neither is an
+			// Always yet, because fault injection makes recoverable
+			// errors routine and a fatal can be a legitimate ctx end.
+			if errors.Is(berr, jetstream.ErrFatal) {
+				fatal++
+				logf("backfill: FATAL client error: %v", berr)
+				assert.Reachable("backfill client aborted with a fatal error",
+					map[string]any{"err": fmt.Sprint(berr)})
+			} else {
+				recoverable++
+				if recoverable <= 5 {
+					logf("backfill: recoverable client error: %v", berr)
+				}
+				assert.Reachable("backfill client surfaced a recoverable error",
+					map[string]any{"err": fmt.Sprint(berr)})
+			}
 			continue
 		}
 		last := batch.LastCursor()
@@ -673,7 +692,8 @@ func runBackfill() {
 	if stats.RebackfillCycles > 0 {
 		assert.Reachable("backfill client ran a too-old re-backfill cycle", nil)
 	}
-	logf("backfill: done batches=%d events=%d stats=%+v", batches, events, stats)
+	logf("backfill: done batches=%d events=%d recoverable_errs=%d fatal_errs=%d stats=%+v",
+		batches, events, recoverable, fatal, stats)
 }
 
 // ── egress driver ─────────────────────────────────────────────────────
@@ -911,27 +931,24 @@ func runKillJetstream() {
 	if pick([]int{0, 0, 0, 1}) == 1 {
 		sig, name = syscall.SIGTERM, "SIGTERM"
 	}
-	// Ledger before signal (attempted semantics, see killRecord): a
-	// restart must never precede its ledger line. An attempted line
-	// whose signals all fail is possible and harmless; a restart with
-	// no line is what the ledger exists to rule out.
+	// Ledger, log, and probes all fire BEFORE the signal. jetstream is
+	// the container's main process under `restart: always`: a SIGKILL
+	// takes the container — and this command process — down with it, so
+	// anything sequenced after the signal may never run. Both probes
+	// therefore carry attempted semantics, matching the ledger.
 	ledgerErr := appendKillLedger(killRecord{UnixTS: time.Now().Unix(), Signal: name, PIDs: pids})
 	if ledgerErr != nil {
 		logf("kill: ledger append failed: %v", ledgerErr)
+	} else {
+		assert.Reachable("the kill ledger recorded a signal", nil)
 	}
-	signalled := false
+	logf("kill: sending %s to jetstream pid(s) %v", name, pids)
+	assert.Reachable("the kill command signalled the jetstream process",
+		map[string]any{"signal": name})
 	for _, pid := range pids {
 		if err := syscall.Kill(pid, sig); err != nil {
 			logf("kill: %s pid %d failed: %v", name, pid, err)
-		} else {
-			signalled = true
 		}
-	}
-	logf("kill: sent %s to jetstream pid(s) %v", name, pids)
-	assert.Reachable("the kill command signalled the jetstream process",
-		map[string]any{"signal": name})
-	if ledgerErr == nil && signalled {
-		assert.Reachable("the kill ledger recorded a signal", nil)
 	}
 }
 

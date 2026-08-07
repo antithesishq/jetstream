@@ -183,18 +183,31 @@ gate)
 - `witnessed-at-monotonic-under-concurrent-ingest` (Q10): SUT-side
   ratchet check in `appendLocked` via `internal/dst`; needs zero
   faults; expected RED.
-- Deferred here from stage 1 review (deliberate, 2026-08-05): the
-  durability evidence file's mandatory
-  `Sometimes("a restart observed segment data behind the last
-  pre-crash flush")` — it needs pre-kill state capture that this
-  stage's seq→hash machinery builds anyway. Until it lands, a green
-  stage-1 durability Always does not prove kills sample the
-  fsync boundary.
+- ~~Deferred here from stage 1 review: the durability evidence file's
+  mandatory `Sometimes("a restart observed segment data behind the
+  last pre-crash flush")`~~ **OUT OF SCOPE BY DESIGN (user, 2026-08-07):
+  no disk-level faults are available, and both process kills and
+  container restarts preserve the kernel page cache, so
+  written-but-unsynced data always survives — the fsync boundary is
+  unreachable in this harness.** The fsync-before-commit ordering
+  stays with the CI strict-mem power-loss VFS oracle tier, exactly the
+  division of labor deployment-topology.md prescribed ("do not
+  retire"). Stage-1 durability greens must be read with this scope:
+  they prove metadata↔bytes consistency across crash recovery, not
+  sync ordering.
 - Also from stage 1 review: the kill ledger records ATTEMPTED signals
   (written before signaling), and a thread-pause fault can widen the
   marker-check→signal race so a kill lands inside a quiet window.
   `no-unexplained-daemon-exit` must treat ledger lines as attempted
   and tolerate that race.
+- Simplified by the restart-policy switch (2026-08-07): the supervisor
+  is gone; jetstream is the container main process under
+  `restart: always`. Exit 0 (clean TERM) and 137 (SIGKILL) are ignored
+  by the platform; ANY other exit code is flagged natively by "No
+  unexpected container exits" — the platform now does the
+  black-box exit accounting itself. What remains for this property is
+  the panic-marker⇒nonzero-exit clause (the expected-RED Q15 arm) and
+  ledger↔restart correlation for triage, not detection.
 
 **Gate run (60 min)**
 - Pass: both properties red with counterexamples that reproduce the

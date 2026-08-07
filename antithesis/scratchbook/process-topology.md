@@ -46,16 +46,19 @@ Three containers, one replica each, all on one Docker network
 
 ```
 pid 1  docker-init                        (compose init: true)
- └─ bash /usr/local/bin/jetstream-supervise
-     └─ /usr/local/bin/jetstream serve    (the SUT; restarted by the
-                                           loop ~1s after any exit)
+ └─ /usr/local/bin/jetstream serve       (the SUT, main process;
+                                          compose restart: always)
     [transient] /opt/antithesis/test/v1/main/anytime_kill_jetstream
     [transient] /opt/antithesis/test/v1/main/anytime_quiet_durability_check
 ```
 
-- The supervisor loop exists so the DIY kill produces an in-container
-  process restart instead of a container exit (a compose `restart:`
-  policy would nullify platform node faults; the supervisor does not).
+- Exit-code contract (the reason `restart: always` is safe): Antithesis
+  ignores container exits with code 0 (clean SIGTERM shutdown) and 137
+  (SIGKILL). ANY other exit code — e.g. a Go panic's exit 2 — is
+  flagged by the built-in "No unexpected container exits". The DIY
+  kill only ever produces 0 or 137, so it stays invisible while real
+  crashes surface natively. The container restarts with /data intact,
+  so crash recovery is exercised on every kill.
 - The two `anytime_` commands are symlinks to the instrumented
   workload binary (`helper_workload`), executed IN this container by
   the Antithesis composer. They live here deliberately: the kill must
@@ -153,4 +156,4 @@ the containers reaches anything outside the environment (hermetic).
 | jetstream → sim `subscribeRepos` WS | jetstream process death (DIY kill); or packet drops outlasting the atmos client timeout | fresh connect on restart; or in-process atmos reconnect (`OnReconnect` → the rare live-reconnect probe) |
 | jetstream → sim HTTP (getRepo etc.) | per-request failures under packet drops | atmos retries; failures recorded to the backfill store, retried by the 45s retry runner |
 | workload → jetstream WS/HTTP | jetstream process death; packet drops → client timeouts | drivers treat as transient and exit 0; next invocation redials |
-| in-container signals | n/a | supervisor restarts jetstream ~1s after any exit |
+| in-container signals | n/a | container exits (0 or 137) and `restart: always` brings it back; any other exit code is flagged by the platform |
