@@ -12,6 +12,7 @@ import (
 	"github.com/jcalabro/atmos/xrpc"
 
 	"github.com/bluesky-social/jetstream/api/jetstream"
+	"github.com/bluesky-social/jetstream/internal/dst"
 )
 
 // maxRebackfillStalls bounds consecutive re-backfill cycles that make no
@@ -588,6 +589,11 @@ func (e *Engine) runBackfillThenLive(ctx context.Context, emitBatch func([]Event
 	defer stopFlusher()
 
 	cursor := e.cfg.Request.AfterSeq
+	// prevCutover carries the prior cycle's cutover for the dst monotonicity
+	// probe; the gate keeps a session with no re-backfill from evaluating it
+	// (that never-evaluated case is the probe's "or unreachable" arm).
+	var prevCutover uint64
+	hadCutover := false
 	for {
 		sealedTip, stopped, serr := e.sweepSealedArchive(loopCtx, dl, emit, backfillStopped, cursor)
 		if serr != nil {
@@ -616,6 +622,11 @@ func (e *Engine) runBackfillThenLive(ctx context.Context, emitBatch func([]Event
 		// the dedup floor and resume) monotonic non-decreasing, so the matcher-floor
 		// invariant below (resume >= cutover >= prior floor) actually holds.
 		cutover := max(sealedTip, cursor)
+		if hadCutover {
+			dst.ClientCutoverMonotonic(prevCutover, cutover, sealedTip, cursor)
+		}
+		dst.ClientCutoverResumeBranch(sealedTip, cursor)
+		prevCutover, hadCutover = cutover, true
 		resume, tooOld := e.tailLiveFromCutover(loopCtx, b, cutover)
 		if !tooOld {
 			// Clean stop: ctx cancelled or the consumer broke the iterator.
@@ -633,9 +644,11 @@ func (e *Engine) runBackfillThenLive(ctx context.Context, emitBatch func([]Event
 		// flush only on the periodic flusher tick or the final flush), inverting
 		// delivery order at the seam. A folding consumer still converges, but the
 		// seam must stay in seq order. A flush stop means the consumer is done.
+		seamRows := b.pending()
 		if !b.flush() {
 			break
 		}
+		dst.ClientSeamFlushPushed(seamRows)
 
 		// §14 too-old 400: re-backfill from the last durably-processed seq. Bound
 		// the cycles and require the resume cursor to strictly advance past the
@@ -676,7 +689,9 @@ func (e *Engine) runBackfillThenLive(ctx context.Context, emitBatch func([]Event
 
 		if resume <= cursor {
 			e.rebackfillStalls++
-			if e.rebackfillStalls >= maxRebackfillStalls {
+			exhausted := e.rebackfillStalls >= maxRebackfillStalls
+			dst.ClientRebackfillStallBudget(exhausted, resume, e.rebackfillStalls)
+			if exhausted {
 				b.emitError(fatal(fmt.Errorf(
 					"jetstream: re-backfill made no progress after %d cursor-too-old cycles at seq %d",
 					e.rebackfillStalls, resume)))

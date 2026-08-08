@@ -1,6 +1,6 @@
 ---
 sut_path: /home/exedev/jetstream
-commit: 661b6efddf493031cf2fe639b6567d473e685192 (branch antithesis-dst)
+commit: 01157f7 (branch antithesis-dst, stage-3 workload changes uncommitted on top)
 updated: 2026-08-08
 external_references:
   - path: https://github.com/bluesky-social/jetstream/issues
@@ -237,6 +237,28 @@ against a real filesystem.
 - Does the xrpc retry policy retry a **truncated 200** on `getBlock`, or does it surface as a `ReadBlockFrame` decode error that permanently stops the entry?
 
 ### cutover-seam-monotonic-and-gapless — One ordered stream across cutover and re-backfill
+
+> **Implementation status (2026-08-08, stage 3): IMPLEMENTED WITH DEFERRALS.**
+> `parallel_driver_backfill` gains a 1-in-4 cutover mode (120s budget,
+> `WithAfterSeq(0)`, never BackfillOnly; `WORKLOAD_FORCE_CUTOVER=1` local override)
+> with streaming per-batch checks — strictly increasing seqs across cutover and
+> re-backfill seams (duplicate vs. regression classified in details, with
+> `rebackfill_cycles` at violation time) and non-empty rev on every commit — the
+> CheckStructuralInvariants clauses restated stream-wise; the plain draw's
+> BackfillOnly bias drops from 1-in-2 to 1-in-4 so more sessions can cut over.
+> dst probes inside `internal/client` (verified absent from the SUT binary):
+> `AlwaysOrUnreachable` on cutover-cursor monotonicity at the `max()` site,
+> `Sometimes` on the `max()` resume branch, `Sometimes` on the seam flush pushing
+> buffered live rows (new `batcher.pending()` accessor), and a report-only
+> `Sometimes` on the exhausted stall budget (the evidence correction forbids
+> `Unreachable` there). Anti-vacuity: `Reachable` "cutover mode crossed the
+> backfill-to-live seam"; the existing too-old re-backfill `Reachable` and the
+> SUT-side planBackfill-pagination probe cover the remaining `Sometimes` clauses.
+> **Deferred:** the differential reference-subscriber `R` clauses (no-gap
+> set-inclusion) — unresolved R-starvation false-positive risk under Profile B —
+> and the `anytime_` lookback-restart fault vector (harness work outside this
+> stage). Per-DID rev monotonicity is deliberately not implemented (forbidden
+> under too-old churn).
 
 | | |
 |---|---|
@@ -888,6 +910,30 @@ coverage as an unchecked DoD item: *"Oracle coverage for import-then-rewrite
 ### hello-gated-cursor-never-resumes-below-floor — A hello-gated cursor is never silently served below the floor
 
 *Category 3 (read correctness and client protocol).*
+
+> **Implementation status (2026-08-08, stage 3): IMPLEMENTED WITH DEFERRALS.**
+> `parallel_driver_subscribe` gains a 1-in-8 hello-hold mode with its own 120s
+> budget (`WORKLOAD_FORCE_HELLO=1` local override): probe the floor via the new
+> `probeFloorOK` (distinguishes floor-inactive from transient failure; both skip
+> arms fall through without counting), connect
+> `/subscribe-v2?cursor=floor+δ&requireHello=true` with δ from {1, 2, 16, 64}
+> (all inside the one-segment floor step), hold the hello while polling the floor
+> through concurrent probe connects, then send a valid empty `options_update` and
+> judge the first delivered seq. The v2 policy clause ships **EXPECTED RED**:
+> `Always` "refused pre-upgrade or first delivers at or above the floor at
+> delivery time" with cursor / floor_at_connect / floor_hold / first_seq /
+> held_ms details; a pre-upgrade too-old 400 is its pass arm and routes through
+> `assertFloorCarried`. Expected-green clauses: first seq at or above the
+> requested cursor, and strictly increasing seqs in a bounded tail (≤200 events /
+> ≤30s). `Sometimes` (anti-vacuity): the floor advanced past a held hello cursor.
+> `Reachable`: the hello was held across at least one floor poll. A
+> `process_start_time_seconds` change across the attempt voids the whole
+> evaluation (Q9 floor regression); nothing is asserted on the `time_us` path,
+> the hello wait itself, or the clamped-mode metric; everything is scoped to
+> floor > 1. **Deferred:** the differential no-hole clause against a reference
+> subscriber `R` (smallest-retained-seq equality plus retained-kind set
+> inclusion) — the same unresolved R-starvation risk under Profile B; the
+> client-observable first-seq >= cursor bound stands in.
 
 > **Q12: defect by omission — two clauses with different expectations.** The no-hole
 > clause is expected to **PASS**; the v2-policy clause (seq-cursor only) is expected to

@@ -375,3 +375,30 @@ first `Sometimes` with zero code changes.
 > addresses for `R`. Either give `R` a re-anchor strategy (accept the 400, re-backfill,
 > and resume the map at the new floor) or run the differential clauses under **Profile A**
 > only. Unresolved.
+
+> **Stage-3 implementation addendum (2026-08-08).** Landed: the cutover mode in
+> `parallel_driver_backfill` (1-in-4 draw, 120s budget, `WithAfterSeq(0)`, never
+> BackfillOnly; BackfillOnly bias in the plain draw cut to 1-in-4) with streaming
+> per-batch order/rev checks — bounded state, never the accumulated slice; the
+> checks restate `CheckStructuralInvariants` semantics stream-wise without
+> importing the slice-based oracle API; dst probes inside `internal/client` at
+> the `max()` cutover site (`AlwaysOrUnreachable` monotonicity + `Sometimes`
+> resume branch), at the seam flush (`Sometimes`, backed by a new
+> `batcher.pending()` accessor), and at the stall site (report-only
+> `Sometimes("a stream exhausted the re-backfill stall budget with ErrFatal")`,
+> honoring the reversed-`Unreachable` correction). **Partial correction
+> compliance, recorded deliberately:** the correction's companion `Always` — a
+> stream that exhausted the budget did so only after the resume cursor genuinely
+> failed to advance across all five cycles — was dropped as near-tautological:
+> the engine resets `rebackfillStalls` on every advancing cycle (engine.go), so
+> exhaustion already implies five consecutive non-advancing cycles by
+> construction, and the `Sometimes` details carry (resume, cycles) for triage.
+> **Deferred, both by coordinator decision:** (1) the differential
+> reference-subscriber `R` clauses (the no-gap set-inclusion against a reference
+> stream) — the R-starvation false-positive risk under Profile B recorded above
+> is still unresolved; (2) the `anytime_` lookback-restart fault vector — real
+> harness work outside the stage scope, so the fleet-wide simultaneous-refusal
+> fan-out is not yet driven and the stall-budget `Sometimes` relies on ordinary
+> Profile B floor churn (which, under a monotone floor, structurally cannot arm
+> the exhaustion condition outside the ms-wide rejection-to-plan window or a Q9
+> regression — expect it unfired on fault-free timelines).

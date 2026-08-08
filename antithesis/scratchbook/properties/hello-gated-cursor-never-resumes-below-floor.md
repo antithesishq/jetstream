@@ -403,3 +403,29 @@ records the pre-upgrade decision rather than what was served.
 > addresses for `R`. Either give `R` a re-anchor strategy (accept the 400, re-backfill,
 > and resume the map at the new floor) or run the differential clauses under **Profile A**
 > only. Unresolved.
+
+> **Stage-3 implementation addendum (2026-08-08).** Landed: the hello-hold mode
+> in `parallel_driver_subscribe` (1-in-8 draw, own 120s budget,
+> `WORKLOAD_FORCE_HELLO=1` local override): floor probed via the new
+> `probeFloorOK` (floor-inactive vs. transient failure are now distinct; skips
+> fall through to the menu and never count), cursor = floor + δ with
+> δ ∈ {1, 2, 16, 64}, hello held across concurrent floor polls, valid empty
+> `options_update` as the hello, first-delivered-seq judgment, and a
+> `process_start_time_seconds` restart guard that voids the whole attempt (Q9).
+> Clause 2 ships expected-RED exactly as specified; the pre-upgrade too-old 400
+> is its pass arm. The mode gate also requires tip headroom
+> (tip > floor + max-delta + one segment) so a post-clamp floor near the writer
+> next-seq can never turn the cursor into a future seq that ResolveCursor drops
+> to ModeLive — that path delivers from the re-read tip and would benignly fail
+> the expected-green first-seq bound. **Deferred by coordinator decision:** the
+> differential no-hole clause against a reference subscriber `R` (smallest
+> retained seq >= N plus retained-kind set inclusion) — the R-starvation risk
+> under Profile B recorded above is unresolved; the implemented first-seq >= N
+> bound is the client-observable stand-in. **Known rework for the post-fix
+> regression test:** the anti-vacuity `Sometimes` ("the lookback floor advanced
+> past a held hello cursor") sits after the mode's firstSeq==0 early return.
+> Once the SUT fix lands — the server re-checks the floor after the hello and
+> closes the connection with the too-old signal — a held session past the floor
+> delivers nothing, the mode returns on the transient arm, and the `Sometimes`
+> starves. The rework must evaluate it before the first read and add a
+> close-signal pass arm to the policy clause.

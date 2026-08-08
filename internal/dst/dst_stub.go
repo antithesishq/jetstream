@@ -77,3 +77,10 @@ func ColdReplayNoProgress(current, stopSeq uint64)                              
 func DropCounted()                                                              {}
 func ClientDictRefetched()                                                      {}
 func ClientDictShedCompression()                                                {}
+
+// Cutover-seam engine probes.
+
+func ClientCutoverMonotonic(prev, cutover, sealedTip, cursor uint64)        {}
+func ClientCutoverResumeBranch(sealedTip, cursor uint64)                    {}
+func ClientSeamFlushPushed(rows int)                                        {}
+func ClientRebackfillStallBudget(exhausted bool, resume uint64, cycles int) {}

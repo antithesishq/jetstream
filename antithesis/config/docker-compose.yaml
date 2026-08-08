@@ -9,8 +9,10 @@
 # is on (half the catalog reads /metrics), compaction is forced via
 # tombstone cap 1 (defaults never compact inside a run), and the committed
 # .env is deliberately NOT reused (it sets JETSTREAM_SKIP_MERGE_DISCOVERY,
-# which disables the #262 crash-recovery path). Cursor lookback stays at
-# the shipped 36h default (profile A).
+# which disables the #262 crash-recovery path). Cursor lookback is set
+# to 45s (profile B, floor-active); profile A drops the env var to fall
+# back to the shipped 36h default. See the JETSTREAM_CURSOR_LOOKBACK
+# comment below.
 #
 # The jetstream service deliberately sets `restart: always` (Antithesis
 # guidance): container exit codes 0 (clean SIGTERM shutdown) and 137

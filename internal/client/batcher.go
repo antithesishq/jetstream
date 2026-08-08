@@ -121,6 +121,16 @@ func (b *batcher) flushLocked() bool {
 	return true
 }
 
+// pending reports how many rows sit buffered awaiting a flush.
+// Observability only (the dst seam-flush probe reads it to distinguish
+// rows-flushed from an empty buffer); the count is advisory, since a
+// concurrent flush can drain the buffer immediately after.
+func (b *batcher) pending() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return len(b.buf)
+}
+
 // stopped reports whether the consumer asked to stop.
 func (b *batcher) stopped() bool {
 	b.mu.Lock()

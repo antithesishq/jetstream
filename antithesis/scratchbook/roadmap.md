@@ -1,7 +1,7 @@
 ---
 sut_path: /home/exedev/jetstream
 commit: 7081374 (branch antithesis-dst)
-updated: 2026-08-05
+updated: 2026-08-08
 ---
 
 # Roadmap — gated stages
@@ -293,13 +293,57 @@ fetch→connect jitter to light the stale-id Reachable directly.
   with saved cursors. The v2-policy clause is **expected to fail**
   (Q12) — a red gate is the deliverable, not a defect in the harness.
 
-**Gate run (60 min)**
-- Pass: cutover-seam clauses evaluated at least once under kills with
-  no counterexamples; the hello-gated no-hole clause is green; the
-  v2-policy clause is red with counterexamples that triage to the
-  documented Q12 mechanism.
-- Fail action: a red cutover-seam needs log-level triage before any
-  workload change — it is a plausible real bug.
+**Gate run (60 min) — binary criteria** (reconciled pre-launch after
+review, 2026-08-08: the original "no-hole clause is green" wording is
+implementable only with the reference subscriber R, which is deferred
+(unresolved R-starvation FP risk under Profile B); the shipped
+client-observable bound replaces it. "Cutover-seam clauses" is scoped
+to the Always/AlwaysOrUnreachable/Reachable set — reviewer B proved
+three engine Sometimes probes structurally unfired under a monotone
+floor; they are report-only. The `anytime_` lookback-restart vector is
+also deferred: harness work beyond probe lines; single-client too-old
+cycles already run ~17/hour under Profile B.)
+- Evaluated at least once with no counterexamples (Always):
+  - "the cutover-mode client emits strictly increasing seqs across
+    cutover and re-backfill seams"
+  - "a cutover-mode commit event always carries a non-empty rev"
+  - "a hello-gated replay first delivers at or above its requested
+    cursor"
+  - "hello-gated session seqs strictly increase after the hello"
+- No counterexamples, evaluation NOT required (AlwaysOrUnreachable —
+  evaluation needs a second cutover, i.e. a §14 cycle inside one
+  session): "successive cutover cursors never decrease within a
+  session".
+- Reached at least once: "cutover mode crossed the backfill-to-live
+  seam" (triage must confirm ≥1 firing with sealed_tip > 0 — it can
+  also fire on a bootstrap-empty archive); "a cutover-mode session
+  completed a too-old re-backfill cycle"; "a hello was held across at
+  least one floor poll before being sent"; "the lookback floor
+  advanced past a held hello cursor" (Sometimes).
+- **Expected RED (the stage deliverable):** "a hello-gated v2 seq
+  connect is refused pre-upgrade or first delivers at or above the
+  floor at delivery time" — red with ≥1 counterexample matching the
+  Q12 signature (refused=false, first_seq >= cursor,
+  first_seq < floor_hold, floor_hold > cursor, held_ms ≳ 3000). Red
+  for the documented reason IS the pass; green means the vector never
+  armed (check the floor-advanced Sometimes) — re-gate, not pass.
+- Report-only (NOT criteria): "a cutover took the max() resume branch
+  above the sealed tip", "the re-backfill seam flush pushed buffered
+  live rows before the next sweep", "a stream exhausted the
+  re-backfill stall budget with ErrFatal" — all three structurally
+  excluded by monotone-floor arithmetic (a too-old implies
+  resume < floor <= fresh sealed tip); armed only by a Q9
+  floor-regression coincidence. Silence expected.
+- Baseline holds, with pre-registered count shifts: subscribe-menu
+  probe counts drop ~30-50% (hello holds eat driver throughput);
+  plain-backfill sweep/re-backfill Reachable counts drop (1-in-4 of
+  backfill invocations divert to cutover mode; BackfillOnly bias cut
+  1-in-2 → 1-in-4); live-reconnect re-check stays opportunistic;
+  the exit-1 bootstrap-listRepos signature stays KNOWN.
+- Fail action: a red cutover-seam Always needs log-level triage before
+  any workload change — it is a plausible real bug (no benign arm
+  exists per review). A green hello policy clause means vacuity, not
+  health.
 
 ## Stage 4 — Merged sim+oracle privileged workload
 

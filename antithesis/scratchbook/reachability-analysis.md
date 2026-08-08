@@ -1,7 +1,7 @@
 ---
 sut_path: /home/exedev/jetstream
 commit: written before the 60m run; see git log for the exact commit
-updated: 2026-08-04
+updated: 2026-08-08
 ---
 
 # Reachability analysis — workload quality measurement
@@ -327,6 +327,77 @@ criteria in roadmap.md Stage 2 (reconciled post-review).
 - Baseline: all stage-1.5 probes stay reached; kill/quiet/durability
   invocation counts drop ~1/3 (three-way composer split in the server
   container) — reached-once thresholds unaffected.
+
+## Stage 3 gate hypotheses (written before launch)
+
+Changes under test: the stage-3 commit (cutover mode in the backfill
+driver with streaming strict-increase/non-empty-rev checks; hello-hold
+mode in the subscribe driver with tip-headroom + floor-active gates;
+four engine dst probes at the §14 loop's decision points; BackfillOnly
+bias 1-in-2 → 1-in-4; probeFloorOK). Binary criteria in roadmap.md
+Stage 3 (reconciled post-review). Sim rate 50 events/s; steady-state
+tip−floor gap ≈ 2,250-3,750 vs the 1,064 headroom threshold (~2×).
+
+- Expected reached: seam-crossed Reachable (sweeps ran 158/hour at
+  baseline); cutover re-backfill-cycle Reachable (~5-15/hour — cycles
+  concentrate in the 120s cutover sessions; pessimistic 3/hour still
+  gives P(zero) ≈ 5%); hello held Reachable and floor-advanced
+  Sometimes (every completed delivery arm; ~10-20/hour, holds survive
+  inside quiet windows where a floor step lands within the 90s budget
+  in nearly every survived hold).
+- Expected RED: the hello policy Always, ~5-15 counterexamples/hour,
+  all matching the Q12 signature. The pass arm (pre-upgrade 400) needs
+  the floor step inside the ~2-5s probe→connect gap — a few/hour.
+- Expected evaluated clean: cutover strict-increase (thousands of
+  batch evaluations across ~17 cutover sessions/hour) and
+  non-empty-rev; hello green pair (10-20 evals/hour).
+- Expected evaluated-or-silent: ClientCutoverMonotonic (~5-20
+  evals/hour via slow-handoff and >45s-stall reconnects; unevaluated
+  is acceptable per AlwaysOrUnreachable).
+- Expected UNREACHED (structural, report-only): the max()-branch,
+  seam-flush, and stall-budget Sometimes — excluded by monotone-floor
+  arithmetic; armed only by a Q9 regression landing in the ms-wide
+  rejection→plan window.
+
+Pre-registered triage rules (reviewer B, signature-based):
+- Hello policy cx with refused=false, first_seq >= cursor,
+  first_seq < floor_hold, floor_hold > cursor, held_ms ≳ 3000 =
+  **Q12 — the deliverable**.
+- Hello cx with first_seq < cursor AND no restart between the
+  driver's tip-probe and the hello draw = NOT Q12 — a
+  replay-below-cursor server bug, new P1 finding. The same signature
+  WITH a kill-ledger restart in that blind window = the residual
+  Q9/ModeLive chain (four-way coincidence) — environmental; close it
+  next pass by scraping process-start before probeTip.
+- Hello policy cx with floor_hold <= cursor = impossible by
+  construction (assert gated on floor_hold > n) — harness bug.
+- Floor-carry cx with empty/truncated 400 body and a long dial =
+  environmental (packet-drop window truncated the body).
+- Cutover strict-increase cx, kind=duplicate with
+  rebackfill_cycles > 0 = suspect the straddling-unit matcher floor;
+  kind=regression with a reconnect in-session = suspect live dedup or
+  downloader ordering. Real bugs either way — no benign arm exists.
+- ClientCutoverMonotonic cx = P0 (violates a by-construction
+  invariant); details show which max() input regressed.
+- Cutover re-backfill Reachable at 0 after 60 min = check
+  environmental starvation first (correlate with live-reconnect count
+  and packet-drop budget; quiet-heavy runs suppress the >45s stall
+  windows) before treating as a workload gap.
+- Hello attempts consistently voided by the restart guard or skipped
+  on headroom (skip logs cluster after long drop windows) = expected
+  gate behavior; investigate only if completed arms ≈ 0 run-wide.
+
+Expected noise (pre-registered): hello holds dying transiently in
+kill windows (no assertion — lost evaluations only); the usual
+kill/flip/durability command pass-path noise; the KNOWN exit-1
+bootstrap-listRepos signature (count may shift with kill clustering).
+
+Baseline: all stage-2 probes stay reached. Pre-registered count
+shifts: subscribe-menu probes −30-50% (holds eat throughput);
+plain-backfill sweep-completed and too-old-cycle Reachables drop
+(1-in-4 diversion to cutover mode + BackfillOnly bias cut); kill/
+quiet/durability cadence unchanged from stage 2. Reached-once
+thresholds unaffected.
 
 ### Ranked follow-ups
 

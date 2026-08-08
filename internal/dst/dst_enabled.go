@@ -417,3 +417,62 @@ func BackfillDropMissingBlock(n int) {
 	assert.Unreachable("a backfill record drop was counted as missing_block",
 		map[string]any{"count": n})
 }
+
+// ── Cutover-seam engine probes (internal/client/engine.go) ───────────
+//
+// The §14 re-backfill loop's branch outcomes are invisible from outside
+// the client, so these fire at the engine's own decision points. Like
+// the refreshDict probes above, internal/client is not linked into the
+// SUT binary (go list -deps ./cmd/jetstream), so they only ever run in
+// the workload container's thick client.
+
+// ClientCutoverMonotonic guards the max(sealedTip, cursor) invariant at
+// the cutover site: within one run, each cutover cursor must be at or
+// above the previous one, or the live dedup floor and the matcher floor
+// both regress. AlwaysOrUnreachable because the engine only computes a
+// SECOND cutover after a §14 re-backfill cycle, and a session with no
+// cycle legitimately never evaluates it. sealedTip and cursor are the
+// max() inputs, carried so a firing shows which one regressed.
+func ClientCutoverMonotonic(prev, cutover, sealedTip, cursor uint64) {
+	assert.AlwaysOrUnreachable(cutover >= prev,
+		"successive cutover cursors never decrease within a session",
+		map[string]any{"prev": prev, "cutover": cutover, "sealed_tip": sealedTip, "cursor": cursor})
+}
+
+// ClientCutoverResumeBranch marks which side max() picked: a cursor
+// above the freshly-learned sealed tip means live delivery from the
+// unsealed active segment outran sealing — the rare branch whose
+// removal is the one-token mutation the cutover property targets.
+func ClientCutoverResumeBranch(sealedTip, cursor uint64) {
+	assert.Sometimes(cursor > sealedTip,
+		"a cutover took the max() resume branch above the sealed tip",
+		map[string]any{"sealed_tip": sealedTip, "cursor": cursor})
+}
+
+// ClientSeamFlushPushed marks the pre-sweep seam flush finding buffered
+// live rows to push (engine.go's hazard 2: without that flush, archive
+// rows from the next sweep overtake older buffered live rows). rows is
+// the batcher's occupancy just before the flush; a concurrent flusher
+// tick may have drained it already, in which case the rows were still
+// delivered before the next sweep and the claim holds.
+func ClientSeamFlushPushed(rows int) {
+	assert.Sometimes(rows > 0,
+		"the re-backfill seam flush pushed buffered live rows before the next sweep",
+		map[string]any{"rows": rows})
+}
+
+// ClientRebackfillStallBudget observes the anti-ping-pong stall counter
+// on every non-advancing §14 cycle. Report-only. Under a monotone floor
+// the exhaustion arm is structurally excluded: a too-old rejection means
+// the cutover sat below the floor, the floor is some sealed segment's
+// MinSeq, so the fresh sweep re-learns a sealed tip at or above that
+// floor and the resume advances — unless the floor moved inside the
+// ms-wide rejection-to-plan window, or a crash-recovery regressed the
+// floor/seqs (Q9). Sometimes rather than Unreachable is the evidence
+// correction's agreed shape: an Unreachable would fail on exactly that
+// legitimate Q9 coincidence, which this property does not own.
+func ClientRebackfillStallBudget(exhausted bool, resume uint64, cycles int) {
+	assert.Sometimes(exhausted,
+		"a stream exhausted the re-backfill stall budget with ErrFatal",
+		map[string]any{"resume": resume, "cycles": cycles})
+}

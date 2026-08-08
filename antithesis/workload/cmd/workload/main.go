@@ -193,28 +193,40 @@ var floorRE = regexp.MustCompile(`floor (\d+)`)
 // dict-rejection 400 body ("... current dictionary id is 539363336 ...").
 var currentDictRE = regexp.MustCompile(`current dictionary id is (\d+)`)
 
-// probeFloor learns the current lookback floor by connecting to
+// probeFloorOK learns the current lookback floor by connecting to
 // /subscribe-v2 with cursor=1 and parsing the too-old rejection body.
-// Returns 0 when the connect is not refused (floor still at 1, e.g.
-// Profile A) or on any transient failure.
-func probeFloor(ctx context.Context, base string) uint64 {
+// ok distinguishes the two zero cases: (0, true) means the connect was
+// accepted, so the floor is genuinely inactive (at or below 1, e.g.
+// Profile A); (0, false) is a transient failure (transport error,
+// unexpected status, unparseable body) that says nothing about the
+// floor. Callers that must not conflate "no floor" with "probe failed"
+// (the hello-hold mode's skip gate) use this form.
+func probeFloorOK(ctx context.Context, base string) (floor uint64, ok bool) {
 	res := dial(ctx, base+"/subscribe-v2?cursor=1")
 	if res.conn != nil {
 		_ = res.conn.Close(websocket.StatusNormalClosure, "probe done")
-		return 0
+		return 0, true
 	}
 	if res.status != http.StatusBadRequest || !strings.Contains(res.body, "cursor too old") {
-		return 0
+		return 0, false
 	}
 	m := floorRE.FindStringSubmatch(res.body)
 	if m == nil {
-		return 0
+		return 0, false
 	}
 	n, err := strconv.ParseUint(m[1], 10, 64)
 	if err != nil {
-		return 0
+		return 0, false
 	}
-	return n
+	return n, true
+}
+
+// probeFloor is probeFloorOK without the failure distinction: 0 covers
+// both "floor inactive" and "transient failure", the historical
+// contract every other caller wants.
+func probeFloor(ctx context.Context, base string) uint64 {
+	floor, _ := probeFloorOK(ctx, base)
+	return floor
 }
 
 // cursorCase is one row of the boundary-case menu from the
@@ -295,6 +307,37 @@ func runSubscribe() {
 		startTS, startOK := scrapeProcessStart(ctx)
 		if floor := probeFloor(ctx, base); floor > 1 {
 			runPairedCursorProbe(ctx, base, floor, startTS, startOK)
+			return
+		}
+	}
+
+	// Hello-hold mode (hello-gated-cursor-never-resumes-below-floor): a
+	// v2 seq-cursor connect with requireHello=true whose hello is held
+	// while the lookback floor advances past the cursor. Needs an active
+	// floor (Profile B) AND tip headroom above the cursor menu, so an
+	// unmet draw falls through to the normal menu — a skip must not count
+	// as an evaluation. The headroom gate closes a benign-counterexample
+	// hole: after the all-segments-older clamp the floor can land on a
+	// tiny freshest segment with floor+delta at or beyond the writer
+	// next-seq, which ResolveCursor drops to ModeLive (clamped) — the
+	// post-hello tip re-read then legitimately delivers below the
+	// requested cursor and the expected-green first-seq bound would
+	// false-fire. tip only grows after the probe, so tip > floor +
+	// max-delta + one segment's worth of slack makes a future-seq draw
+	// structurally impossible. The process start time is read BEFORE the
+	// floor probe (same Q9 rationale as the paired-cursor probe: a
+	// crash-recovery can regress the floor).
+	const helloHeadroom = 64 + 1000 // max delta + ~one harness segment (50 commits/s x 20s rotate)
+	forceHello := os.Getenv("WORKLOAD_FORCE_HELLO") == "1"
+	if forceHello || pick([]int{0, 1, 2, 3, 4, 5, 6, 7}) == 0 {
+		startTS, startOK := scrapeProcessStart(ctx)
+		floor, ok := probeFloorOK(ctx, base)
+		switch {
+		case ok && floor > 1 && startOK && tip > floor+helloHeadroom:
+			runHelloHold(base, floor, startTS)
+			return
+		case forceHello:
+			logf("hello-hold: preconditions unmet (floor=%d ok=%v startOK=%v tip=%d); skipping", floor, ok, startOK, tip)
 			return
 		}
 	}
@@ -774,16 +817,193 @@ func readFirstSeq(ctx context.Context, conn *websocket.Conn) uint64 {
 	}
 }
 
+// ── hello-hold mode ───────────────────────────────────────────────────
+
+// helloHoldPollInterval paces the concurrent floor probes while the
+// hello is held. The floor advances one sealed segment per compaction
+// force-rotate (~20s), so a few-second cadence samples every step.
+const helloHoldPollInterval = 3 * time.Second
+
+// assertHelloPolicy owns the v2 policy clause of
+// hello-gated-cursor-never-resumes-below-floor (single call site so the
+// message stays unique; the pre-upgrade-refusal pass arm and the
+// held-hello delivery arm both route through it). EXPECTED RED on
+// current code (Q12): the cursor decision is made before the websocket
+// upgrade and never re-made after the hello, so a connect whose hello
+// outlives a floor advance is served from below the floor instead of
+// being refused. floorHold is the highest floor observed while the
+// hello was held; within one process lifetime the floor only advances,
+// so first_seq < floorHold proves the delivery-time floor was bypassed
+// (restarts void the evaluation before this is called).
+func assertHelloPolicy(refused bool, cursor, floorConnect, floorHold, firstSeq uint64, heldMS int64) {
+	assert.Always(refused || firstSeq >= floorHold,
+		"a hello-gated v2 seq connect is refused pre-upgrade or first delivers at or above the floor at delivery time",
+		map[string]any{
+			"refused": refused, "cursor": cursor, "floor_at_connect": floorConnect,
+			"floor_hold": floorHold, "first_seq": firstSeq, "held_ms": heldMS,
+		})
+}
+
+// runHelloHold drives one hello-gated v2 session: connect at
+// cursor = floor + delta with requireHello=true, hold the hello while
+// polling the floor through concurrent probe connects, then send a
+// valid empty options_update and judge the first delivered seq. The
+// floor probe that chose the cursor ran in the caller; floorConnect is
+// its result and startTS the process start time scraped before it.
+//
+// The 60s driver deadline is structurally too short here — the floor
+// lags by the 45s lookback and advances only on the ~20s compaction
+// force-rotate, so a hold that crosses one advance runs 30-75s — hence
+// the mode's own 120s budget.
+func runHelloHold(base string, floorConnect uint64, startTS float64) {
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+
+	// Cursor menu (menu axis): delta above the probed floor. The floor
+	// moves in whole-segment steps and a harness segment holds ~1,000
+	// seqs (50 commits/s against a 20s force-rotate), so every delta
+	// stays inside the first retained segment above the floor and a
+	// single floor step passes the cursor: 1 is the just-above-floor
+	// boundary, 2 its off-by-one neighbor, 16 and 64 mid-segment depths.
+	delta := pick([]uint64{1, 2, 16, 64})
+	n := floorConnect + delta
+	url := fmt.Sprintf("%s/subscribe-v2?cursor=%d&requireHello=true", base, n)
+	logf("hello-hold: floor=%d delta=%d cursor=%d", floorConnect, delta, n)
+
+	connectedAt := time.Now()
+	res := dial(ctx, url)
+	if res.err != nil || res.conn == nil {
+		if res.status == http.StatusBadRequest && strings.Contains(res.body, "cursor too old") {
+			// The floor advanced past the cursor between the probe and this
+			// connect: the pre-upgrade refusal is the policy clause's pass
+			// arm, and the rejection body must carry the floor.
+			assertHelloPolicy(true, n, floorConnect, 0, 0, 0)
+			assertFloorCarried(res.body, map[string]any{
+				"mode": "hello-hold", "cursor": n, "floor_at_connect": floorConnect, "body": res.body,
+			})
+			logf("hello-hold: refused pre-upgrade with cursor-too-old (pass arm)")
+			return
+		}
+		logf("hello-hold: connect failed status=%d (transient): %v", res.status, res.err)
+		return
+	}
+	defer res.conn.Close(websocket.StatusNormalClosure, "done")
+	res.conn.SetReadLimit(1 << 24)
+
+	// Hold the hello. The server sends nothing pre-hello (the pull loop
+	// and its ping ticker start only after <-helloCh), so the held
+	// connection needs no reads; the floor is watched through separate
+	// probe connects. Stop when the floor passes the cursor or the hold
+	// budget runs out (the budget leaves ~30s of the mode's deadline for
+	// delivery and the tail read). A connection or probe death here is
+	// transient: exit clean, no assertion.
+	const holdBudget = 90 * time.Second
+	floorHold := floorConnect
+	for time.Since(connectedAt) < holdBudget && floorHold <= n {
+		if !sleepCtx(ctx, helloHoldPollInterval) {
+			logf("hello-hold: deadline during the hold (transient)")
+			return
+		}
+		if f, ok := probeFloorOK(ctx, base); ok && f > floorHold {
+			floorHold = f
+		}
+	}
+	heldMS := time.Since(connectedAt).Milliseconds()
+
+	// A valid empty options_update payload is a legitimate hello
+	// (ParseUpdatePayload accepts it; signalHello fires only on valid
+	// payloads).
+	if werr := res.conn.Write(ctx, websocket.MessageText,
+		[]byte(`{"type":"options_update","payload":{}}`)); werr != nil {
+		logf("hello-hold: hello write failed after %dms (transient): %v", heldMS, werr)
+		return
+	}
+	firstSeq := readFirstSeq(ctx, res.conn)
+	if firstSeq == 0 {
+		logf("hello-hold: no event delivered after the hello (transient)")
+		return
+	}
+
+	// Q9 restart guard, load-bearing at ~1 kill per 30s of timeline: the
+	// floor can regress across a crash-recovery, so any restart between
+	// the pre-probe scrape and this one voids every floor comparison
+	// above and below. The held connection itself cannot survive a
+	// restart (process death is the only connection killer), so a
+	// delivered first seq plus an unchanged start time covers the whole
+	// attempt.
+	endTS, endOK := scrapeProcessStart(ctx)
+	if !endOK || endTS != startTS {
+		logf("hello-hold: restart detected or start-time scrape failed (endOK=%v); voiding the evaluation", endOK)
+		return
+	}
+
+	details := map[string]any{
+		"cursor": n, "floor_at_connect": floorConnect, "floor_hold": floorHold,
+		"first_seq": firstSeq, "held_ms": heldMS,
+	}
+	if heldMS > helloHoldPollInterval.Milliseconds() {
+		assert.Reachable("a hello was held across at least one floor poll before being sent", details)
+	}
+	// Anti-vacuity: the policy clause only means something when the floor
+	// actually passed the held cursor.
+	assert.Sometimes(floorHold > n, "the lookback floor advanced past a held hello cursor", details)
+	if floorHold > n {
+		assertHelloPolicy(false, n, floorConnect, floorHold, firstSeq, heldMS)
+	} else {
+		logf("hello-hold: floor never passed the held cursor (floor_hold=%d <= cursor=%d); policy clause vacuous", floorHold, n)
+	}
+	// The client-observable no-hole bound (the full smallest-retained
+	// differential is deferred with the reference subscriber R).
+	assert.AlwaysGreaterThanOrEqualTo(firstSeq, n,
+		"a hello-gated replay first delivers at or above its requested cursor", details)
+
+	// Bounded strictly-increasing tail within the hello session.
+	prev := firstSeq
+	got := 1
+	tctx, tcancel := context.WithTimeout(ctx, 30*time.Second)
+	defer tcancel()
+	for got < 200 {
+		_, data, err := res.conn.Read(tctx)
+		if err != nil {
+			break
+		}
+		var ev wireEvent
+		if json.Unmarshal(data, &ev) != nil || ev.Cursor == 0 {
+			continue
+		}
+		assert.AlwaysGreaterThan(ev.Cursor, prev,
+			"hello-gated session seqs strictly increase after the hello", details)
+		prev = ev.Cursor
+		got++
+	}
+	logf("hello-hold: done cursor=%d floor_hold=%d first=%d held_ms=%d events=%d",
+		n, floorHold, firstSeq, heldMS, got)
+}
+
 // ── backfill driver ───────────────────────────────────────────────────
 
 func runBackfill() {
+	// Cutover-focused mode (cutover-seam-monotonic-and-gapless): the
+	// 20/45s sessions below are structurally too short to cross a
+	// re-backfill seam under Profile B (the floor lags by the 45s
+	// lookback), so the seam checks get their own mode with a longer
+	// budget. WORKLOAD_FORCE_CUTOVER=1 is a local-verification override
+	// only (never set in the Antithesis compose).
+	if os.Getenv("WORKLOAD_FORCE_CUTOVER") == "1" || pick([]int{0, 1, 2, 3}) == 0 {
+		runCutoverSession()
+		return
+	}
+
 	deadline := pick([]time.Duration{20 * time.Second, 45 * time.Second})
 	ctx, cancel := context.WithTimeout(context.Background(), deadline)
 	defer cancel()
 	base := serverBase()
 
 	opts := []jetstream.Option{jetstream.WithAfterSeq(0)}
-	backfillOnly := pick([]bool{true, false})
+	// 1-in-4 rather than the original 1-in-2: a BackfillOnly session can
+	// never cut over, and the cutover seam is where this driver's newest
+	// coverage lives.
+	backfillOnly := pick([]int{0, 1, 2, 3}) == 0
 	if backfillOnly {
 		opts = append(opts, jetstream.WithBackfillOnly())
 	}
@@ -919,6 +1139,133 @@ func runBackfill() {
 	}
 	logf("backfill: done batches=%d events=%d recoverable_errs=%d fatal_errs=%d stats=%+v",
 		batches, events, recoverable, fatal, stats)
+}
+
+// ── cutover-seam mode ─────────────────────────────────────────────────
+
+// runCutoverSession drives the full backfill→live path (WithAfterSeq(0),
+// never WithBackfillOnly) and checks the cutover-seam contract on the
+// public API stream: seqs strictly increasing across the cutover and
+// every §14 re-backfill seam, and every commit carrying a non-empty rev
+// — the two CheckStructuralInvariants clauses restated stream-wise,
+// because a sweep is 10^5-10^6 events and must never be accumulated.
+// Per-DID rev monotonicity is deliberately absent: a re-backfill cycle
+// is a replay, and the oracle's own doc restricts that checker to
+// non-replayed streams.
+//
+// The engine-branch observations (max() resume branch, seam flush,
+// stall budget) live as dst probes inside internal/client, which this
+// session's thick client links; the existing "backfill client ran a
+// too-old re-backfill cycle" Reachable and the SUT-side planBackfill
+// pagination probe already cover the remaining anti-vacuity clauses.
+func runCutoverSession() {
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	base := serverBase()
+
+	opts := []jetstream.Option{jetstream.WithAfterSeq(0)}
+	// Menu axis: batch sizes around the client batcher default (64) plus
+	// the minimum. A partially-filled batch at the moment of a too-old
+	// rejection is what arms the seam flush (engine hazard 2), and small
+	// sizes leave partial batches more often.
+	opts = append(opts, jetstream.WithBatchSize(pick([]int{1, 16, 63, 64, 65})))
+	if pick([]bool{true, false}) {
+		opts = append(opts, jetstream.WithZstdCompression())
+	}
+
+	client, err := jetstream.Subscribe(base, opts...)
+	if err != nil {
+		logf("cutover: subscribe construction failed (transient): %v", err)
+		return
+	}
+	defer func() { _ = client.Close() }()
+
+	// Bounded state only: the previous seq, counters, and the first
+	// violation of each clause. The assertion evaluates once per batch
+	// rather than per event so a million-event sweep does not build a
+	// million details maps.
+	var prev, events, batches, recoverable, fatalErrs uint64
+	seamCrossed := false
+	for batch, berr := range client.Events(ctx) {
+		if berr != nil {
+			// Transient under fault injection (kills run ~700-1000/hour);
+			// the client recovers in place, so log bounded and keep
+			// iterating. A fatal ends the iterator on its own; the stall
+			// budget probe inside the engine owns that signal.
+			if errors.Is(berr, jetstream.ErrFatal) {
+				fatalErrs++
+				logf("cutover: fatal client error: %v", berr)
+			} else {
+				recoverable++
+				if recoverable <= 5 {
+					logf("cutover: recoverable client error: %v", berr)
+				}
+			}
+			continue
+		}
+		evs := batch.Events()
+		if len(evs) == 0 {
+			continue
+		}
+		var violKind, violDID, violEventKind string
+		var violPrev, violSeq, emptyRevSeq uint64
+		for i := range evs {
+			ev := &evs[i]
+			if prev != 0 && ev.Seq <= prev && violKind == "" {
+				violKind, violPrev, violSeq = "regression", prev, ev.Seq
+				if ev.Seq == prev {
+					violKind = "duplicate"
+				}
+				violDID, violEventKind = ev.DID, string(ev.Kind)
+			}
+			if ev.Seq > prev {
+				prev = ev.Seq
+			}
+			if ev.Kind == jetstream.KindCommit && emptyRevSeq == 0 &&
+				(ev.Commit == nil || ev.Commit.Rev == "") {
+				emptyRevSeq = ev.Seq
+			}
+		}
+		batches++
+		events += uint64(len(evs))
+		stats := client.Stats()
+		assert.Always(violKind == "",
+			"the cutover-mode client emits strictly increasing seqs across cutover and re-backfill seams",
+			map[string]any{
+				"kind": violKind, "prev": violPrev, "seq": violSeq,
+				"did": violDID, "event_kind": violEventKind,
+				"batch_first": evs[0].Seq, "batch_last": batch.LastCursor(),
+				"rebackfill_cycles": stats.RebackfillCycles, "batches": batches, "events": events,
+			})
+		assert.Always(emptyRevSeq == 0,
+			"a cutover-mode commit event always carries a non-empty rev",
+			map[string]any{"seq": emptyRevSeq, "batches": batches})
+		// The live region begins past the sealed tip once a sweep has
+		// converged (the Stats() idiom the plain driver uses for its
+		// sweep-completed Reachable).
+		if !seamCrossed && stats.Pages > 0 && stats.ResidualGap == 0 &&
+			stats.PlannedThrough == stats.SealedTip && batch.LastCursor() > stats.SealedTip {
+			// sealed_tip in the details matters at triage: a bootstrap-empty
+			// archive fires this with SealedTip == 0, so proving the real
+			// seam needs at least one firing with sealed_tip > 0.
+			seamCrossed = true
+			assert.Reachable("cutover mode crossed the backfill-to-live seam",
+				map[string]any{
+					"sealed_tip": stats.SealedTip, "planned_through": stats.PlannedThrough,
+					"last": batch.LastCursor(),
+				})
+		}
+	}
+	finalStats := client.Stats()
+	// The mode's own anti-vacuity marker: the plain driver's re-backfill
+	// Reachable is starved by the same short-session argument that
+	// motivates this mode, and cycles concentrate here.
+	if finalStats.RebackfillCycles > 0 {
+		assert.Reachable("a cutover-mode session completed a too-old re-backfill cycle",
+			map[string]any{"cycles": finalStats.RebackfillCycles, "events": events})
+	}
+	logf("cutover: done batches=%d events=%d recoverable_errs=%d fatal_errs=%d seam_crossed=%v stats=%+v",
+		batches, events, recoverable, fatalErrs, seamCrossed, finalStats)
 }
 
 // ── egress driver ─────────────────────────────────────────────────────
