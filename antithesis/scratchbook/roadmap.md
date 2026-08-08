@@ -256,6 +256,33 @@ client-observable bound replaces it, recorded in the catalog)
   fetch→connect gap in the subscribe driver (deliberate jitter)
   before re-gating.
 
+**GATE VERDICT (2026-08-08, run aeb00ff3fedd042516bc4224f2f2c10c-60-0):
+PASS-WITH-FINDINGS — stage 2 closed.** All binary criteria met:
+- Flip Reachable 262 (dice ≈1-in-8.4; 9 double-flips in the event
+  sample; B→A events prove the relay executes; ledger exactly
+  consistent: 958 lines = 696 kill + 262 flip).
+- Rotation-400 evidence via the refetch arm (9) — the stale-id
+  Reachable stayed dark (fetch→connect gap is ms; optional jitter
+  follow-up, not gating).
+- Rotation-crossing Always: 39 evals, 0 cx; 7 carried
+  after_dict_rejection=true and the bound held (one example by
+  exactly 1 seq).
+- **BONUS: the shed arm — expected rare-or-zero — fired 4×** (a fault
+  window landed in the 400→refetch gap). Both refreshDict arms are
+  now demonstrated reachable; the property's hardest reachability
+  claim is closed.
+- Exit-code health: one signature only — the KNOWN stage-1.5 exit-1
+  bootstrap-listRepos finding (5 cx, log-verified same mechanism,
+  count FELL from 7). No new signatures.
+- Baseline watch item: live-reconnect 59 → 0 — total server kills
+  rose to ~958/hr (kills + flips), shortening process lifetimes and
+  displacing in-process reconnects with fresh connects. Documented
+  mechanism, stage-1 precedent; re-check at stage 3.
+
+Carry-forwards: the bootstrap-listRepos no-retry SUT finding (open,
+maintainer decision); opportunistic live-reconnect re-check; optional
+fetch→connect jitter to light the stale-id Reachable directly.
+
 ## Stage 3 — Serve-path correctness properties (thin client)
 
 **Build**
