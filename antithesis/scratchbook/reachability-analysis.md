@@ -399,6 +399,36 @@ plain-backfill sweep-completed and too-old-cycle Reachables drop
 quiet/durability cadence unchanged from stage 2. Reached-once
 thresholds unaffected.
 
+## Stage 3 gate scorecard (1d4d81ecde6b9e03e240740e31b70cb4-60-0)
+
+PASS-WITH-FINDINGS; every pre-registration held; stage 3 closed.
+Instrumentation healthy (14,504 init_coverage hits, no session
+errors, full parallelism). Highlights:
+- Cutover family: strict-increase and non-empty-rev Always 170 evals
+  each, 0 cx; cutover-monotonic AlwaysOrUnreachable evaluated 64×
+  clean; seam crossed 171 (sealed_tip > 0 confirmed); cutover-mode
+  re-backfill cycles 42.
+- Hello family: first-delivery bound and tail strict-increase 44
+  evals each, 0 cx; held Reachable 41; floor-advanced Sometimes 44.
+- **Q12 RED delivered: 44/44 counterexamples on the policy clause
+  match the pre-registered signature**; log-verified moments
+  -5910895913490288526 @ 99.742 (floor 205152→205160 across a 6.4 s
+  hold, replay from held cursor 205154) and 2292703440578976324 @
+  116.032. Rate 44/hr vs hypothesized 5-15/hr — the floor-advanced
+  Sometimes pairs 1:1 with policy cx: the vector armed on every
+  survived hold. Pass arm (pre-upgrade 400) never fired.
+- Report-only trio silent as the monotone-floor arithmetic predicts:
+  max-branch 0/521 evals, seam-flush 0/67, stall-budget 0 evals.
+- Exit codes: only the KNOWN bootstrap-listRepos exit-1 signature
+  (12 cx, log-verified; 5→12 within the kill-clustering rule).
+- Baseline: nothing silent, 0 cx on green properties; stale-dict-id
+  Reachable lit 0→2 and live-reconnect recovered 0→3 (both stage-2
+  carry-forwards closed); plain-backfill sweeps −27% as predicted;
+  subscribe-menu drops smaller than predicted (benign); plain
+  too-old cycles rose 10→17 (benign, cutover mode added 42 more).
+- Cadence: kill 1-in-3.94, flip 1-in-8.14, quiet 1-in-12.8; ledger
+  exact (745 = 542 + 203); durability 174; SIGTERM budget 5/5.
+
 ### Ranked follow-ups
 
 1. `anytime_kill` — unlocks both recovery arms, deterministic

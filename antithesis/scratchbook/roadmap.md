@@ -345,6 +345,55 @@ cycles already run ~17/hour under Profile B.)
   exists per review). A green hello policy clause means vacuity, not
   health.
 
+**GATE VERDICT (2026-08-08, run 1d4d81ecde6b9e03e240740e31b70cb4-60-0):
+PASS-WITH-FINDINGS — stage 3 closed.** Every binary criterion met:
+- The four Always properties evaluated clean: cutover strict-increase
+  170 evals / 0 cx, non-empty-rev 170 / 0, hello first-delivery bound
+  44 / 0, hello tail strict-increase 44 / 0.
+- Cutover-monotonic AlwaysOrUnreachable EVALUATED (64, not silent —
+  §14 second cutovers happen in-session) with 0 cx.
+- All reached rows fired: seam crossed 171 (sampled firings show
+  sealed_tip > 0 — not bootstrap-empty), cutover re-backfill cycle 42,
+  hello held 41, floor-advanced Sometimes 44.
+- **FINDING #2 (Q12 — the stage deliverable): the hello policy clause
+  is RED as required — 44/44 counterexamples match the pre-registered
+  Q12 signature** (refused=false, first_seq == cursor < floor_hold,
+  held 3.0–48.6 s). Log-verified at moment input_hash
+  -5910895913490288526 vtime 99.742: floor advanced 205152→205160
+  during a 6.4 s hold; the server replayed from the held cursor 205154
+  anyway. Cross-reference moment: 2292703440578976324 @ 116.032.
+  Mechanism: the floor check runs at connect admission, never re-run
+  at hello delivery (handler.go pre-upgrade cursorPlan used stale).
+  Server-side policy/cost defect, not client correctness. **Maintainer
+  decision needed:** re-check the floor after the hello (re-clamp v1,
+  close with the too-old signal on v2); once fixed this clause flips
+  to a green regression guard and the criterion inverts (the workload
+  anti-vacuity Sometimes then needs the pre-registered rework noted in
+  the evidence file).
+- The three report-only Sometimes stayed silent exactly as the
+  monotone-floor arithmetic predicted (max-branch 521 false evals,
+  seam-flush 67 false, stall-budget 0).
+- Exit-code health: ONE signature only — the KNOWN bootstrap-listRepos
+  exit-1 (12 cx, log-verified same mechanism; count 5→12 within the
+  kill-clustering shift rule). No new signatures.
+- Baseline holds: nothing went silent; zero cx on previously-green
+  properties. Two stage-2 carry-forwards closed opportunistically:
+  stale-dictionary-id Reachable 0→2, live-reconnect 0→3. Kill dice
+  1-in-3.94, flip 1-in-8.14, quiet 1-in-12.8; ledger exactly
+  consistent (745 = 542 kills + 203 flips).
+- Hypothesis misses (benign direction, recorded): Q12 fired 44/hr vs
+  predicted 5-15 (the vector armed on every survived hold); the
+  pre-upgrade-400 pass arm never fired; subscribe-menu counts fell
+  less than predicted; plain too-old cycles rose 10→17 instead of
+  dropping.
+
+Carry-forwards: FINDING #2 (Q12) to the maintainer with the two
+moments above; FINDING #1 (bootstrap-listRepos no-retry) still open;
+optional hardening: scrape process-start before probeTip to close the
+residual Q9/ModeLive blind window (no such cx appeared this run);
+deferred from this stage: reference subscriber R (differential no-gap
+clauses) and the anytime_ lookback-restart vector.
+
 ## Stage 4 — Merged sim+oracle privileged workload
 
 **Build** (the largest stage; consider a 15 min smoke run before the
