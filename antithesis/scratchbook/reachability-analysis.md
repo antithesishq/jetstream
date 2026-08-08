@@ -298,6 +298,36 @@ PASS-WITH-FINDINGS; every pre-registration held. Highlights:
 - Watch item: backfill ErrFatal fired ~once per sweep (1,008) —
   classify the fatal error strings in a future driver pass.
 
+## Stage 2 gate hypotheses (written before launch)
+
+Changes under test: commit b74bad2 (dictionary rotation). Binary
+criteria in roadmap.md Stage 2 (reconciled post-review).
+
+- Expected reached: flip Reachable (composer cadence × 1-in-8 dice ⇒
+  ~100-400 rotations/hour); refetch-arm probe (compressed backfill
+  sessions overlap flips dozens of times/hour — reviewer B:
+  WILL-REACH); rotation-400 evidence via either path.
+- Expected evaluated clean: rotation-crossing Always (labeled subset;
+  evaluations on every kill-induced reconnect; check one
+  after_dict_rejection example at triage as context).
+- Expected rare-or-zero (report-only): shed arm (needs a fault in the
+  400→refetch gap or a refetch straddling the flip-back kill);
+  rejection-names-current Always (evaluates only on stale 400s);
+  stale-id Reachable may be low (fetch→connect gap is ms) — the
+  either/or criterion covers it.
+- Known-finding pre-registration: exit-1 bootstrap-listRepos signature
+  may RISE in count (flips add bootstrap-phase restarts) — same
+  finding, not new. Freeze-window environmental rule extends to
+  kill+flip clusters.
+- Expected noise: relay 137 exits (ledgered as "flip":"relay");
+  flip command dying with its own kill; "flip-back suppressed by
+  quiet window" leaving the server on B (legitimate); a
+  /usr/local/bin/jetstream-dictb row in init_coverage details
+  ("Software was instrumented" stays single-module by design).
+- Baseline: all stage-1.5 probes stay reached; kill/quiet/durability
+  invocation counts drop ~1/3 (three-way composer split in the server
+  container) — reached-once thresholds unaffected.
+
 ### Ranked follow-ups
 
 1. `anytime_kill` — unlocks both recovery arms, deterministic
