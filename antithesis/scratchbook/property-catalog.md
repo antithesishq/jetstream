@@ -1,7 +1,7 @@
 ---
 sut_path: /home/exedev/jetstream
-commit: 4dbe49b33dd804118e6737bf3b422300caf74142
-updated: 2026-08-03
+commit: 661b6efddf493031cf2fe639b6567d473e685192 (branch antithesis-dst)
+updated: 2026-08-08
 external_references:
   - path: https://github.com/bluesky-social/jetstream/issues
     why: User opted in to the issue tracker. Used to source and validate regression-target properties. Every issue-derived property cites primary evidence (mechanism in code, fix commit, attached logs/profiles), not the issue's description. Two issues were checked and rejected as non-defects — #57 (maintainer-confirmed oracle hallucination) and #318 (feature proposal) — and no property is built on either.
@@ -304,15 +304,30 @@ against a real filesystem.
 
 ### v2-zstd-negotiation-never-undecodable — The server never sends a frame the client cannot decode
 
-> **Implementation status (2026-08-03): PARTIALLY IMPLEMENTED.**
+> **Implementation status (2026-08-08): ROTATION CLAUSES IMPLEMENTED (stage 2).**
 > `parallel_driver_subscribe` negotiates dict-zstd on ~40% of v2 connects,
 > asserts every binary frame decodes under the negotiated dictionary,
 > asserts a never-negotiated binary frame is a violation, probes a bogus
 > `?zstdDictionary=` (expects 400 + `unknown zstd dictionary id` marker),
 > and `Reachable`-marks the first decoded frame (anti-vacuity). SUT probes:
-> zstd negotiated, dict rejected. **Not yet:** dictionary rotation (Q19
-> dictA/dictB flip), both `refreshDict` client arms, deflate-offer clause,
-> loss-across-renegotiation.
+> zstd negotiated, dict rejected.
+> **New in stage 2 (Q19):** rotation 400s driven for real — one image, two
+> binaries (`jetstream-dictb` = bytes-4-8 ID patch, build-verified), marker-file
+> entry script, `anytime_flip_dictionary` (quiet-suppressed, 1-in-8 dice,
+> ledger'd) with a 1-in-4 A→B→A double-flip sub-draw relayed through the entry
+> script (the command dies with its own kill); `Reachable` probes at BOTH
+> `refreshDict` arms (`internal/client/live.go` — not linked into the SUT
+> binary); a stale-real-id rejection `Reachable` in the raw driver (the id menu
+> now spans current / bogus-neighborhood / stale-real); and a rotation-crossing
+> client bound — the first thick-client batch after an observed in-session
+> reconnect (dict-rejection flagged in details) never regresses below delivered
+> seqs. **Still not:** the deflate-offer `AlwaysOrUnreachable` (deliberate —
+> pinned by `TestHandlerV2_NeverNegotiatesDeflate`); the full retained-events
+> no-loss clause (needs stage-4 ground truth — the client-observable bound above
+> is deliberately NOT a no-gap claim, since compaction makes gaps legitimate);
+> the degradation-is-never-fatal `Always` (not implemented — `ErrFatal` is
+> surfaced as a `Reachable` only, because fault injection makes a legitimate
+> fatal indistinguishable from a compression-caused one without cause parsing).
 
 > **Q19: no second image needed.** Rotate by copying the embedded dictionary and
 > overwriting **bytes 4–8** — the little-endian uint32 ID per RFC 8878, verified at

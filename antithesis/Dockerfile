@@ -49,6 +49,35 @@ RUN --mount=type=cache,target=/go/pkg/mod \
     go build -tags antithesis -trimpath -buildvcs=false \
       -o /out/jetstream-workload ./antithesis/workload/cmd/workload
 
+# Stage-2 dictionary rotation (Q19): a second jetstream binary whose
+# embedded /subscribe-v2 dictionary differs ONLY in its dictionary ID.
+# internal/zstddict.ParseID reads bytes 4-8 as a little-endian uint32
+# (RFC 8878 §5), so overwriting them with a different nonzero constant
+# (0x20260808, LE bytes 08 08 26 20) yields identical compression
+# content under a new ID — all rotation semantics require. The cmp
+# check fails the build unless the patched blob differs from the
+# original in at least one byte and every differing offset lies in
+# bytes 5-8 (cmp -l is 1-based): magic intact, IDs different, content
+# identical — which is exactly what makes ParseID yield two distinct
+# nonzero IDs. The original blob is restored afterwards.
+# Adjacency invariant: the patched constant must never be idA±1 nor
+# 999999999 — those are the workload's bogus-dictionary menu values,
+# and a collision would turn a bogus draw into a real ID.
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    cp internal/subscribe/zstd_dictionary_v2 /tmp/dict-a && \
+    printf '\010\010\046\040' | dd of=internal/subscribe/zstd_dictionary_v2 \
+      bs=1 seek=4 count=4 conv=notrunc && \
+    test "$(od -A n -t x1 -j 4 -N 4 internal/subscribe/zstd_dictionary_v2 | tr -d ' ')" = "08082620" && \
+    diffs=$(cmp -l /tmp/dict-a internal/subscribe/zstd_dictionary_v2 | awk '{print $1}') && \
+    test -n "$diffs" && \
+    for off in $diffs; do \
+      test "$off" -ge 5 && test "$off" -le 8 || exit 1; \
+    done && \
+    go build -tags antithesis -trimpath -buildvcs=false \
+      -o /out/jetstream-dictb ./cmd/jetstream && \
+    cp /tmp/dict-a internal/subscribe/zstd_dictionary_v2
+
 # ──────────────────────────────────────────────────────────────────────
 FROM debian:stable-slim AS runtime
 
@@ -82,10 +111,19 @@ EXPOSE 8080 6060 7777
 # The simulator keeps the bare runtime stage and carries no template.
 FROM runtime AS server
 
+# Dictionary rotation (Q19): the second binary (patched dictionary ID)
+# and the marker-file entrypoint that selects between the two. The
+# anytime_flip_dictionary command toggles /var/antithesis-harness/dict-b
+# and kills the process; the restart re-enters jetstream-entry, which
+# execs the selected binary (exec preserves the exit-code contract).
+COPY --from=build /out/jetstream-dictb /usr/local/bin/jetstream-dictb
+COPY antithesis/server/jetstream-entry.sh /usr/local/bin/jetstream-entry
 COPY --from=build /out/jetstream-workload /opt/antithesis/test/v1/main/helper_workload
-RUN mkdir -p /var/antithesis-harness && \
+RUN chmod +x /usr/local/bin/jetstream-entry && \
+    mkdir -p /var/antithesis-harness && \
     ln -s helper_workload /opt/antithesis/test/v1/main/anytime_kill_jetstream && \
-    ln -s helper_workload /opt/antithesis/test/v1/main/anytime_quiet_durability_check
+    ln -s helper_workload /opt/antithesis/test/v1/main/anytime_quiet_durability_check && \
+    ln -s helper_workload /opt/antithesis/test/v1/main/anytime_flip_dictionary
 
 # ──────────────────────────────────────────────────────────────────────
 FROM debian:stable-slim AS workload

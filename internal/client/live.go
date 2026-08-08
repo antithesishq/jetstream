@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bluesky-social/jetstream/internal/dst"
 	"github.com/bluesky-social/jetstream/internal/zstddict"
 	"github.com/coder/websocket"
 	"github.com/klauspost/compress/zstd"
@@ -338,6 +339,7 @@ func (c *liveConsumer) refreshDict(ctx context.Context) {
 					c.zstdDecoder.Close()
 					c.zstdDecoder = d
 					c.zstdDictID = id
+					dst.ClientDictRefetched()
 					c.cfg.logger.Info("live zstd dictionary rotated; refetched",
 						"rejected_id", rejected, "new_id", id)
 					return
@@ -348,6 +350,7 @@ func (c *liveConsumer) refreshDict(ctx context.Context) {
 	c.zstdDecoder.Close()
 	c.zstdDecoder = nil
 	c.zstdDictID = 0
+	dst.ClientDictShedCompression()
 	c.cfg.logger.Warn("live zstd dictionary rejected and refetch unavailable; continuing uncompressed",
 		"rejected_id", rejected)
 }

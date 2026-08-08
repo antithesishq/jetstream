@@ -248,15 +248,18 @@ never-negotiate-deflate clause without parsing handshake headers.
   compression content under a different ID, so one image with two binaries and a
   marker-file entrypoint reaches **both** `refreshDict` arms. The
   "degrades to server-strictness only" branch of this question is dead.
-- **New (from Q19).** The A→B→A flip has a timing requirement nobody has sized:
-  the shed arm needs the flip back to A to land *between* the client's rejected
-  connect and its `getZstdDictionary` refetch. That window is one HTTP round trip
-  on the same host. Decide whether to rely on Antithesis network delay to widen
-  it (cheap, probabilistic) or to drive the shed arm deterministically with the
-  network fault instead, and keep the fast flip only as a bonus path. Note the
-  reachability floor either way: the shed `Sometimes` is what proves
-  `live.go:348-353` ran, and it is the clause most likely to sit red-as-unreached.
-  `(partial: mechanism resolved; window sizing not measured)`
+- ~~**New (from Q19).** The A→B→A flip has a timing requirement nobody has sized…~~
+  **Answered by the stage-2 implementation (2026-08-08).** The double flip is a
+  1-in-4 sub-draw of `anytime_flip_dictionary`, relayed through the container
+  entry script (the command dies with its own SIGKILL, so the restarted
+  container executes the second phase): serve the flipped dictionary for a
+  relay delay drawn from **{2,3,4}s**, then toggle back and kill again. The
+  realistic shed path is NOT the one-HTTP-round-trip refetch landing exactly on
+  the flipped-back ID — it is (a) a refetch straddling the flip-back kill
+  (connection refused mid-restart → blob nil → shed) or (b) a packet-drop
+  fault landing in the 400→refetch gap. Both take `live.go:348-353`. The shed
+  `Reachable` stays report-only in the stage-2 gate; the refetch-success arm
+  fires deterministically on any single flip.
 - Can a compressed connection's *first* frame ever arrive before the client's
   decoder is ready? `newLiveConsumer` builds the decoder before the dial
   (`live.go:150-170`, then `session` dials at `:253`), so no — but the decoder is
@@ -316,6 +319,9 @@ never-negotiate-deflate clause without parsing handshake headers.
   with the flip/fault pair; the second-image open question is retired and the
   deflate one closed against an existing test; one new sizing question added.
 
-> **Wrapper status:** references to `internal/dst` above describe the **agreed design**
-> (Q2), not existing code. The package does not exist in the repo and the SDK is absent
-> from `go.mod`.
+> ~~**Wrapper status:** references to `internal/dst` above describe the **agreed design**
+> (Q2), not existing code.~~ **Stale since stage 1:** `internal/dst` exists (enabled +
+> stub pairs behind the `antithesis` build tag), the SDK is in `go.mod`, and as of
+> stage 2 both `refreshDict` arms carry probes
+> (`internal/client/live.go`, `ClientDictRefetched` / `ClientDictShedCompression` —
+> still absent from `go list -deps ./cmd/jetstream`).

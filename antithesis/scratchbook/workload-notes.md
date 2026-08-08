@@ -1,7 +1,7 @@
 ---
 sut_path: /home/exedev/jetstream
-commit: 4dbe49b33dd804118e6737bf3b422300caf74142
-updated: 2026-08-03
+commit: 661b6ef (branch antithesis-dst)
+updated: 2026-08-08
 ---
 
 # Workload notes
@@ -166,10 +166,19 @@ reachability analysis predicts. The workload machinery is validated;
 the shed probe has a documented structural explanation. Run profiles
 should keep alternating A/B until the `anytime_` fault commands land.
 
+## Stage 2 (2026-08-08)
+
+Dictionary rotation landed: two binaries in one server image (bytes-4-8
+ID patch, build-verified), marker-file entry script,
+`anytime_flip_dictionary` (1-in-8 dice, quiet-suppressed, A→B→A
+double-flip relayed via the entry script), probes at both `refreshDict`
+arms, a stale-real-id rejection probe in the raw driver, and a
+rotation-crossing cursor bound in the backfill driver.
+
 ## Deferred
 
 - Merged sim+oracle privileged workload (ground-truth fidelity properties).
-- Dictionary rotation machinery and `refreshDict` arms.
+- ~~Dictionary rotation machinery and `refreshDict` arms.~~ (stage 2)
 - `anytime_` commands (kill, quiet-check, traffic generation).
 - The paired same-floor v1-vs-v2 cursor comparison.
 - requireHello, options_update, filter (collections/DIDs) coverage.

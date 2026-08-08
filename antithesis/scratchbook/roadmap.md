@@ -217,30 +217,44 @@ error classification in a later pass; sweeps −6% vs stage-1 gate
 - Workload: compressed-consumer loss check across rotation
   (reconnect resumes at lastSeq, zero events lost).
 
-**Gate run (60 min)**
-- Pass: a rotation 400 observed at least once;
-  refetch-and-reconnect-compressed arm reached;
-  no-loss-across-renegotiation evaluated at least once with no
-  counterexamples; baseline holds. The shed-compression arm is NOT a
-  pass criterion (needs an A→B→A race or a fault inside the
-  400→refetch window — note whether it fired, expect rare or zero).
-- Inherited from post-stage-1 fixes: the durability probes stay
-  reached at the 1-in-10 draw rate; re-check the live-reconnect probe
-  (possible but rare via packet-drop-induced client timeouts — the
-  fault model never terminates connections). Note "Software was
-  instrumented" lists ONE module by design (shared instrumentation
-  run; see setup-notes.md) — not a defect.
-- Kill dice gate (2026-08-07): the run-5 vs gate A/B showed
-  unthrottled kills (~4,000/hour) halve client progress, and the
-  gate's healthy balance came from quiet-window suppression that the
-  1-in-10 draw gate mostly removed. The kill command now rolls a
-  1-in-4 die through SDK randomness — deliberately NOT a time floor,
-  so the explorer can still fuzz kill CLUSTERS (back-to-back kills,
-  kill-during-recovery) while the average rate lands at the
-  empirically-good level. Expect: recovery arms still reached;
-  sweep/session progress at or above gate-run levels.
-- Fail action: if the flip never lands mid-connection, add a fast
-  double-flip mode before re-gating.
+**Gate run (60 min) — binary criteria** (reconciled pre-launch after
+review: the original "no-loss-across-renegotiation" wording is
+implementable only with stage-4 ground truth; the shipped
+client-observable bound replaces it, recorded in the catalog)
+- Reached at least once: "the dictionary flip command rotated the
+  dictionary".
+- Rotation-400 evidence, at least once, via EITHER "a subscriber was
+  refused with a stale dictionary id after rotation" OR the refetch
+  arm probe "the thick client refetched a rotated dictionary and
+  swapped its decoder" (the refetch arm structurally requires a
+  rotation 400 upstream).
+- Evaluated at least once with no counterexamples: "a thick-client
+  session never observes a cursor regression across an in-session
+  reconnect" (a labeled subset of the generic session bound — its
+  value is the named property and the after_dict_rejection detail).
+- Report-only (NOT criteria): the shed arm "the thick client shed
+  compression after a failed dictionary refetch" (needs a fault inside
+  the 400→refetch gap or a refetch straddling the flip-back kill);
+  "a dictionary rejection never names the rejected id as its current
+  id" (evaluates only on stale 400s); ledger-direction vs
+  actual-binary divergence under relay races (attribute from entry
+  stdout, not the ledger).
+- Inherited: durability probes reached at the 1-in-10 draw;
+  live-reconnect re-check; "Software was instrumented" single module
+  by design; kill dice notes; the stage-1.5 exit-1 finding signature
+  is KNOWN (count may rise with flip-induced bootstrap restarts —
+  same signature, same finding); the freeze-window environmental rule
+  extends to kill+flip clusters; expected new noise: flip command
+  dying with its own SIGKILL, relay 137 exits (now ledgered),
+  "flip-back suppressed by quiet window" leaving the server on B
+  (legitimate state), a new /usr/local/bin/jetstream-dictb row in
+  init_coverage details.
+- Baseline holds (kill/quiet invocation counts drop ~1/3 as the server
+  container's composer budget splits three ways — thresholds are
+  reached-once, not counts).
+- Fail action: if rotation-400 evidence never appears, widen the
+  fetch→connect gap in the subscribe driver (deliberate jitter)
+  before re-gating.
 
 ## Stage 3 — Serve-path correctness properties (thin client)
 

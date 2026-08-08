@@ -75,3 +75,5 @@ func RuntimeGoroutinePanicked(goroutine string, recovered any, stack []byte)    
 func BackfillDropMissingBlock(n int)                                            {}
 func ColdReplayNoProgress(current, stopSeq uint64)                              {}
 func DropCounted()                                                              {}
+func ClientDictRefetched()                                                      {}
+func ClientDictShedCompression()                                                {}

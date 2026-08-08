@@ -50,6 +50,8 @@ func main() {
 		runEgress()
 	case "anytime_kill_jetstream":
 		runKillJetstream()
+	case "anytime_flip_dictionary":
+		runFlipDictionary()
 	case "anytime_quiet_durability_check":
 		runQuietDurabilityCheck()
 	default:
@@ -187,6 +189,10 @@ func probeTimeUSAt(ctx context.Context, base string, k uint64) int64 {
 // body ("... below lookback floor 205819; ...").
 var floorRE = regexp.MustCompile(`floor (\d+)`)
 
+// currentDictRE extracts the advertised current dictionary id from a
+// dict-rejection 400 body ("... current dictionary id is 539363336 ...").
+var currentDictRE = regexp.MustCompile(`current dictionary id is (\d+)`)
+
 // probeFloor learns the current lookback floor by connecting to
 // /subscribe-v2 with cursor=1 and parsing the too-old rejection body.
 // Returns 0 when the connect is not refused (floor still at 1, e.g.
@@ -301,6 +307,13 @@ func runSubscribe() {
 
 	// zstd only exists on v2; draw it, and rarely draw a bogus
 	// dictionary ID to probe server strictness.
+	//
+	// Dictionary-id value menu (menu axis): {current (valid, fetched
+	// fresh), current+1 and 999999999 (bogus neighborhood + far value),
+	// stale-real (a genuinely fetched id refused because a rotation
+	// landed in the fetch→connect gap — not drawn, produced by the
+	// anytime_flip_dictionary cadence)}. The rotation-cadence menu is
+	// the flip command's dice gate + double-flip sub-draw + delay menu.
 	var dictBlob []byte
 	var dictID uint32
 	bogusDict := false
@@ -411,6 +424,28 @@ func runSubscribe() {
 	if bogusDict {
 		assert.Always(res.status == http.StatusBadRequest && strings.Contains(res.body, "unknown zstd dictionary id"),
 			"an unknown zstd dictionary id is refused with HTTP 400 and the rejection marker", details)
+		return
+	}
+	if v2 && dictID != 0 && res.status == http.StatusBadRequest &&
+		strings.Contains(res.body, "unknown zstd dictionary id") {
+		// A REAL, freshly fetched id was refused: a dictionary rotation
+		// landed between our getZstdDictionary fetch and this connect.
+		// Transient by design — the next invocation fetches the new
+		// dictionary; the flip machinery is what makes this reachable.
+		assert.Reachable("a subscriber was refused with a stale dictionary id after rotation", details)
+		// Guard on the rejection body itself: the 400 advertises the
+		// server's current id, which must never be the id it just
+		// refused — a server rejecting its own dictionary would 400
+		// every consumer forever.
+		if m := currentDictRE.FindStringSubmatch(res.body); m != nil {
+			advertised, perr := strconv.ParseUint(m[1], 10, 32)
+			if perr == nil {
+				assert.Always(uint32(advertised) != dictID,
+					"a dictionary rejection never names the rejected id as its current id",
+					map[string]any{"refused_id": dictID, "advertised_current": advertised})
+			}
+		}
+		logf("subscribe: stale dictionary id refused after a rotation (transient)")
 		return
 	}
 	if c.malformed {
@@ -790,7 +825,9 @@ func runBackfill() {
 	}
 	defer func() { _ = client.Close() }()
 
-	var prev, batches, events, recoverable, fatal uint64
+	var prev, batches, events, recoverable, fatal, reconnects uint64
+	reconnectPending := false
+	dictRejectedReconnect := false
 	for batch, berr := range client.Events(ctx) {
 		if berr != nil {
 			// Never swallow silently: the recoverable class includes
@@ -807,6 +844,21 @@ func runBackfill() {
 					map[string]any{"err": fmt.Sprint(berr)})
 			} else {
 				recoverable++
+				// An in-session live-tail reconnect is observable: the
+				// client surfaces it as a recoverable "live tail
+				// reconnecting" error (internal/client/live.go Run). A
+				// dictionary-rotation reconnect additionally wraps
+				// errLiveDictRejected ("live zstd dictionary rejected").
+				if strings.Contains(fmt.Sprint(berr), "live tail reconnecting") {
+					reconnects++
+					reconnectPending = true
+					// Matched on the PINNED server marker (cross-package
+					// contract test), which flows through the wrapped
+					// error chain — not on internal error wording.
+					if strings.Contains(fmt.Sprint(berr), "unknown zstd dictionary id") {
+						dictRejectedReconnect = true
+					}
+				}
 				if recoverable <= 5 {
 					logf("backfill: recoverable client error: %v", berr)
 				}
@@ -823,6 +875,29 @@ func runBackfill() {
 			assert.AlwaysGreaterThanOrEqualTo(last, prev,
 				"backfill batch cursors never decrease within a session",
 				map[string]any{"prev": prev, "last": last, "batches": batches})
+		}
+		if reconnectPending {
+			// Rotation-crossing client-observable bound: the live tail
+			// resumes each reconnect at lastSeq (live.go subscribeURL)
+			// and dedups the at-least-once overlap, so the first batch
+			// after an in-session reconnect — dictionary rotation
+			// included — must never regress below what was already
+			// delivered. Deliberately NOT a no-gap/density claim:
+			// compaction makes gaps legitimate. The full retained-events
+			// no-loss clause needs stage-4 ground truth. Guarded on
+			// prev != 0 like the sibling assert: a reconnect before any
+			// delivered batch leaves no bound to check.
+			if prev != 0 {
+				assert.AlwaysGreaterThanOrEqualTo(last, prev,
+					"a thick-client session never observes a cursor regression across an in-session reconnect",
+					map[string]any{
+						"after_dict_rejection": dictRejectedReconnect,
+						"reconnects":           reconnects,
+						"batches":              batches,
+					})
+			}
+			reconnectPending = false
+			dictRejectedReconnect = false
 		}
 		prev = last
 		batches++
@@ -1112,6 +1187,14 @@ const (
 	quietUntilPath      = harnessDir + "/quiet-until"
 	killLedgerPath      = harnessDir + "/kill-ledger.jsonl"
 	ingestWatermarkPath = harnessDir + "/ingest-watermark"
+	// dictBMarkerPath selects which jetstream binary the container's
+	// entry script execs at (re)start: present = jetstream-dictb (the
+	// patched dictionary ID), absent = stock jetstream. Q19 rotation.
+	dictBMarkerPath = harnessDir + "/dict-b"
+	// flipBackPath arms the entry script's A->B->A double-flip relay:
+	// it holds the flip-back delay in seconds and is consumed by the
+	// restarted container (see jetstream-entry.sh).
+	flipBackPath = harnessDir + "/flip-back"
 )
 
 // requestQuietWindow asks the Antithesis platform to pause fault
@@ -1224,6 +1307,9 @@ type killRecord struct {
 	UnixTS int64  `json:"unix_ts"`
 	Signal string `json:"signal"`
 	PIDs   []int  `json:"pids"`
+	// Flip marks a dictionary-rotation kill and carries its direction
+	// ("A->B" / "B->A"); empty for plain kills.
+	Flip string `json:"flip,omitempty"`
 }
 
 func appendKillLedger(rec killRecord) error {
@@ -1241,6 +1327,18 @@ func appendKillLedger(rec killRecord) error {
 	}
 	_, err = f.Write(append(line, '\n'))
 	return err
+}
+
+// appendKillLedgerAttempt appends one attempted-signal line and owns
+// the ledger Reachable (single call site, shared by the kill and flip
+// commands). Called BEFORE signaling: a restart must never precede its
+// ledger line.
+func appendKillLedgerAttempt(rec killRecord) {
+	if err := appendKillLedger(rec); err != nil {
+		logf("ledger append failed: %v", err)
+		return
+	}
+	assert.Reachable("the kill ledger recorded a signal", nil)
 }
 
 // ── DIY node fault ────────────────────────────────────────────────────
@@ -1281,7 +1379,7 @@ func runKillJetstream() {
 		logf("kill skipped this draw")
 		return
 	}
-	pids := findByComm("jetstream")
+	pids := findJetstreamPIDs()
 	if len(pids) == 0 {
 		logf("kill: no jetstream process in this container; nothing to do")
 		return
@@ -1300,12 +1398,7 @@ func runKillJetstream() {
 	// takes the container — and this command process — down with it, so
 	// anything sequenced after the signal may never run. Both probes
 	// therefore carry attempted semantics, matching the ledger.
-	ledgerErr := appendKillLedger(killRecord{UnixTS: time.Now().Unix(), Signal: name, PIDs: pids})
-	if ledgerErr != nil {
-		logf("kill: ledger append failed: %v", ledgerErr)
-	} else {
-		assert.Reachable("the kill ledger recorded a signal", nil)
-	}
+	appendKillLedgerAttempt(killRecord{UnixTS: time.Now().Unix(), Signal: name, PIDs: pids})
 	logf("kill: sending %s to jetstream pid(s) %v", name, pids)
 	assert.Reachable("the kill command signalled the jetstream process",
 		map[string]any{"signal": name})
@@ -1355,6 +1448,15 @@ func watchTermShutdownBudget(pids []int) {
 	}
 }
 
+// jetstreamComm reports whether a /proc comm value names a jetstream
+// server binary. Both names matter since dictionary rotation (Q19):
+// the entry script execs either the stock binary (comm "jetstream") or
+// the patched-dictionary one (comm "jetstream-dictb" — 15 chars, so it
+// fits TASK_COMM_LEN untruncated but does NOT equal "jetstream").
+func jetstreamComm(comm string) bool {
+	return comm == "jetstream" || comm == "jetstream-dictb"
+}
+
 // anyAlive reports whether any of the pids is still a live jetstream
 // process. It reads /proc/<pid>/stat rather than comm existence: a
 // zombie (state Z, exited but unreaped) must count as exited — the
@@ -1372,7 +1474,7 @@ func anyAlive(pids []int) bool {
 		if open < 0 || closeParen < open {
 			continue
 		}
-		if s[open+1:closeParen] != "jetstream" {
+		if !jetstreamComm(s[open+1 : closeParen]) {
 			continue // pid reused by another process
 		}
 		fields := strings.Fields(s[closeParen+1:])
@@ -1383,13 +1485,14 @@ func anyAlive(pids []int) bool {
 	return false
 }
 
-// findByComm returns the PIDs whose /proc comm equals name exactly.
-func findByComm(name string) []int {
+// findJetstreamPIDs returns the PIDs of the running jetstream server
+// process (either binary; see jetstreamComm).
+func findJetstreamPIDs() []int {
 	matches, _ := filepath.Glob("/proc/[0-9]*/comm")
 	var pids []int
 	for _, m := range matches {
 		b, err := os.ReadFile(m)
-		if err != nil || strings.TrimSpace(string(b)) != name {
+		if err != nil || !jetstreamComm(strings.TrimSpace(string(b))) {
 			continue
 		}
 		var pid int
@@ -1398,6 +1501,91 @@ func findByComm(name string) []int {
 		}
 	}
 	return pids
+}
+
+// ── dictionary rotation fault (Q19) ───────────────────────────────────
+
+// runFlipDictionary rotates the /subscribe-v2 dictionary: toggle the
+// dict-b marker and SIGKILL jetstream so the restarted container's
+// entry script execs the other binary — identical compression content
+// under a different dictionary ID (the bytes-4-8 patch). Every live
+// compressed consumer is then refused with the rotation 400 and must
+// refetch (refreshDict), which is what reaches the client recovery
+// arms this stage targets.
+//
+// A rare sub-draw arms the A->B->A double flip. This command cannot
+// outlive its own SIGKILL (jetstream is the container main process),
+// so the second phase — serve the flipped dictionary for a few
+// seconds, flip back, kill again — is executed by the restarted
+// container's entry script, which consumes the flip-back intent file
+// written here. The double flip is the race that can land a client's
+// dictionary refetch on the id it was just rejected with (or on a
+// dead socket mid-restart), taking the shed-compression arm.
+//
+// Rotation-cadence menu (shape axis): 1-in-8 dice gate — rarer than
+// kills, since every rotation churns ALL compressed consumers at once
+// — with a 1-in-4 double sub-draw and a flip-back delay drawn from
+// {2,3,4}s.
+func runFlipDictionary() {
+	// WORKLOAD_FORCE_FLIP=1|double: LOCAL-VERIFICATION override only
+	// (never set in the Antithesis compose); bypasses the dice gate and
+	// forces the single or double variant. Quiet suppression stays on.
+	force := os.Getenv("WORKLOAD_FORCE_FLIP")
+	// Quiet-window suppression (correction C5), exactly like the kill
+	// command: a rotation restart inside a quiet window would be a
+	// self-inflicted fault the window promised to exclude.
+	if until := quietUntilUnix(); until > time.Now().Unix() {
+		logf("flip suppressed by quiet window (until unix %d)", until)
+		return
+	}
+	if force == "" && pick([]int{0, 1, 2, 3, 4, 5, 6, 7}) != 0 {
+		logf("flip skipped this draw")
+		return
+	}
+	pids := findJetstreamPIDs()
+	if len(pids) == 0 {
+		logf("flip: no jetstream process in this container; nothing to do")
+		return
+	}
+
+	direction := "A->B"
+	if _, err := os.Stat(dictBMarkerPath); err == nil {
+		if err := os.Remove(dictBMarkerPath); err != nil {
+			logf("flip: marker remove failed: %v; aborting without a kill", err)
+			return
+		}
+		direction = "B->A"
+	} else if err := writeHarnessFile(dictBMarkerPath, []byte("1")); err != nil {
+		logf("flip: marker create failed: %v; aborting without a kill", err)
+		return
+	}
+
+	// Armed only AFTER the marker toggle succeeded: an abort above must
+	// never leave an orphan intent that an unrelated later restart
+	// would execute as a surprise rotation.
+	double := force == "double" || (force == "" && pick([]int{0, 1, 2, 3}) == 0)
+	if double {
+		delay := pick([]int{2, 3, 4})
+		if err := writeHarnessFile(flipBackPath, fmt.Appendf(nil, "%d", delay)); err != nil {
+			logf("flip: arming the double-flip relay failed: %v (continuing as a single flip)", err)
+			double = false
+		} else {
+			logf("flip: double-flip armed (flip back after %ds on the other dictionary)", delay)
+		}
+	}
+
+	// Ledger, log, and probe fire BEFORE the signal (attempted
+	// semantics, same as the kill command): the SIGKILL takes the
+	// container — and this command process — down with it.
+	appendKillLedgerAttempt(killRecord{UnixTS: time.Now().Unix(), Signal: "SIGKILL", PIDs: pids, Flip: direction})
+	logf("flip: rotated dictionary %s (double=%v); sending SIGKILL to jetstream pid(s) %v", direction, double, pids)
+	assert.Reachable("the dictionary flip command rotated the dictionary",
+		map[string]any{"direction": direction, "double": double})
+	for _, pid := range pids {
+		if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
+			logf("flip: SIGKILL pid %d failed: %v", pid, err)
+		}
+	}
 }
 
 // ── quiet-window durability check ─────────────────────────────────────

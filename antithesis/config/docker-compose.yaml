@@ -71,7 +71,11 @@ services:
     # graceful SIGTERM -> exit 0, both ignored by Antithesis; any other
     # exit code is a real failure and is flagged. restart: always
     # brings the container back with /data intact (crash recovery).
-    command: ["jetstream", "serve"]
+    # jetstream-entry selects which binary serves (stock dictionary or
+    # the patched-ID jetstream-dictb) from the dict-b marker that
+    # anytime_flip_dictionary toggles, then execs it — the exec is what
+    # keeps the exit-code contract above intact.
+    command: ["jetstream-entry"]
     restart: always
     depends_on:
       simulator:

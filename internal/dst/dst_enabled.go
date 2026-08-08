@@ -382,6 +382,32 @@ func DropCounted() {
 	assert.Reachable("a backfill or live record drop was counted", nil)
 }
 
+// ── Dictionary rotation: the client refreshDict arms (Q19) ───────────
+//
+// internal/client is not linked into the SUT binary (verified:
+// go list -deps ./cmd/jetstream), so these probes fire only from the
+// thick client inside the workload container. They are the two
+// recovery outcomes of a server-side dictionary rotation
+// (internal/client/live.go refreshDict), unobservable from outside
+// the client except by fragile inference.
+
+// ClientDictRefetched marks the refetch-success arm: the rotated
+// dictionary was refetched, its ID differed from the rejected one, and
+// the decoder was swapped — the reconnect that follows negotiates the
+// new ID. The message names what this site witnesses (the swap), not
+// the reconnect that has not happened yet.
+func ClientDictRefetched() {
+	assert.Reachable("the thick client refetched a rotated dictionary and swapped its decoder", nil)
+}
+
+// ClientDictShedCompression marks the degradation arm: the refetch was
+// unavailable, failed, or returned the just-rejected ID (the A->B->A
+// race / mixed-fleet case), so the consumer sheds compression for its
+// lifetime — the tail must keep flowing.
+func ClientDictShedCompression() {
+	assert.Reachable("the thick client shed compression after a failed dictionary refetch", nil)
+}
+
 // BackfillDropMissingBlock marks the structurally-empty (backfill,
 // missing_block) drop-counter cell (Q16: fail-loud on missing backfill
 // blocks is intended; tolerance is scoped to live diff CARs). Placed
