@@ -370,6 +370,23 @@ PASS-WITH-FINDINGS — stage 3 closed.** Every binary criterion met:
   to a green regression guard and the criterion inverts (the workload
   anti-vacuity Sometimes then needs the pre-registered rework noted in
   the evidence file).
+- **FINDING #3 (unbounded hello wait — possible DoS): the server has
+  no timeout while it waits for a hello.** Site: handler.go:356-362 —
+  the handler blocks on `select { case <-helloCh; case <-ctx.Done() }`
+  with no deadline. The keepalive ping ticker starts only after the
+  hello, inside the subscriber loop, so no pre-hello mechanism closes
+  an idle connection either. Each pre-hello connection holds the
+  handler goroutine, the reader goroutine, and a file descriptor for
+  as long as the client wants. A client can open many `requireHello`
+  connections, send no hello, and exhaust descriptors or memory at
+  near-zero cost per connection. The gate run shows client-side holds
+  up to 48.6 s with no server-side close; the code has no bound at
+  all. History: Q12 scoped this as a design-note Goal; promoted to a
+  finding by the user (2026-08-09). **Maintainer decision needed:**
+  bound the hello wait with a server deadline and close slow
+  connections with a policy signal, and/or run keepalive pings before
+  the hello. A hello deadline also caps FINDING #2's bypass depth at
+  lookback + deadline, but it does not replace the floor re-check.
 - The three report-only Sometimes stayed silent exactly as the
   monotone-floor arithmetic predicted (max-branch 521 false evals,
   seam-flush 67 false, stall-budget 0).
@@ -387,8 +404,10 @@ PASS-WITH-FINDINGS — stage 3 closed.** Every binary criterion met:
   less than predicted; plain too-old cycles rose 10→17 instead of
   dropping.
 
-Carry-forwards: FINDING #2 (Q12) to the maintainer with the two
-moments above; FINDING #1 (bootstrap-listRepos no-retry) still open;
+Carry-forwards: FINDING #2 (Q12 floor re-check) and FINDING #3
+(unbounded hello wait) to the maintainer — the two moments above
+evidence #2; #3 is a code-inspection finding at handler.go:356-362;
+FINDING #1 (bootstrap-listRepos no-retry) still open;
 optional hardening: scrape process-start before probeTip to close the
 residual Q9/ModeLive blind window (no such cx appeared this run);
 deferred from this stage: reference subscriber R (differential no-gap

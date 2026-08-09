@@ -429,3 +429,29 @@ records the pre-upgrade decision rather than what was served.
 > delivers nothing, the mode returns on the transient arm, and the `Sometimes`
 > starves. The rework must evaluate it before the first read and add a
 > close-signal pass arm to the policy clause.
+
+> **Stage-3 findings addendum (2026-08-09).** The stage-3 gate run
+> (1d4d81ecde6b9e03e240740e31b70cb4-60-0) and its review produced two
+> recorded findings on this property's subject; both live in roadmap.md.
+> **FINDING #2 — no floor re-check after the hello.** The server checks
+> the cursor against the lookback floor before the upgrade only
+> (handler.go:218-248). It then waits for the hello and starts delivery
+> from the stale `cursorPlan.StartSeq` (handler.go:364-367). The floor
+> moves during the wait. Result: the server replays from below the
+> current floor, and the client never receives the too-old signal that
+> steers it to the archive path. The gate run shows 44/44
+> counterexamples with this signature. Fix: re-check the floor after
+> `<-helloCh`; clamp on v1; close with the too-old signal on v2.
+> **FINDING #3 — no timeout on the hello wait (possible DoS).** The
+> handler blocks on `<-helloCh` with no deadline (handler.go:356-362),
+> and keepalive pings start only after the hello. Each pre-hello
+> connection holds two goroutines and a file descriptor for as long as
+> the client wants. This entry supersedes the earlier scope note that
+> treated the unbounded wait as a design-note Goal and forbade
+> assertions on it — the prohibition on ASSERTING a bound stands until
+> the maintainer sets one, but the wait is now a recorded finding, not
+> an accepted goal. Workload impact when fixes land: a server hello
+> deadline shorter than the mode's 90 s hold budget will close held
+> connections early; the mode must treat a pre-hello close without the
+> too-old signal as transient (skip), and the hold budget should track
+> the server deadline.
