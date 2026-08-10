@@ -557,3 +557,52 @@ binding on the gate triage:
   armed-fault variant of the same fatal-listing-error behavior.
   Any OTHER nonzero signature is new.
 - Q12 hello RED continues at stage-3 rate (14/15 min) — known.
+
+## Stage 4 gate scorecard (960a2a53de9d6359efbeb8e8551bbd2a-60-0)
+
+PASS-WITH-FINDINGS; stage 4 closed. Instrumentation healthy
+(init_coverage 15,674; no session errors; full parallelism; 174
+properties). Highlights:
+- Coverage Always: 45 evals, 11 cx — ONE class, twice log-verified,
+  = FINDING #4 (delete loss after chain break; async resync never
+  rescheduled after stale-drop/failure; reproduced WITHOUT armed
+  faults). Ring-floor Always clean. Designed-loss guards observed
+  working (gap re-baseline C0 252→2813; counter-reset re-baseline
+  1258→2134); neither pre-registered environmental rule matched —
+  the cx class is a genuine third loss channel, SUT-side.
+- Anti-vacuity/setup rows 6/6: completed-in-quiet-window 52,
+  account-delete 27, sync-row 25, exact-or-absorbed 14, corpus 188,
+  runtime account created. Check outcomes: 113 completed / 36 failed
+  / 75 skipped / 5 voided / 0 busy — no saturation (~52/hr).
+- Fault families 8/8: truncate 193, http 189, response 189,
+  listRepos 189, PLC 141, replay 197, inject 103, disconnect 189.
+- Report-only: merge-discovery 131 (not rare after all);
+  live-reconnect 3→220 (deterministic via disconnect schedules —
+  carry-forward closed); drop-counted FLIPPED reached 262;
+  drain-backlog unfired (expected); voided-by-restart 5.
+- Cold-replay Unreachable fired 3× = FINDING #5 (floor-blind window
+  admits raw below-floor cursor; restart precedes in only 1 of 2
+  verified moments — the restart model was too narrow). All other
+  Unreachables silent, including missing_block.
+- Exit codes: only the KNOWN two-variant exit-1 class (23 cx;
+  bootstrap i/o timeout 14, armed cursor_loop 15 raw events; both
+  signatures log-verified). No panics, no new signatures.
+- Baseline: Q12 hello RED at 70/hr (was 44/hr) with the exact
+  signature + the pass arm's first 3 firings; ledger exact
+  (817 = 542 kills + 275 flips); dice: kill 1-in-3.80, flip
+  1-in-8.42, quiet 1-in-14.8; durability checks 174→98 (plausible
+  STOP_FAULTS competition; reached-once unaffected). One
+  letter-miss: stale-dictionary-id Reachable 2→0 (ms window,
+  stage-2 precedent).
+- sync_deferred oscillates 0↔1 and re-converges; exact-or-absorbed
+  latched 14×; no PLC-restriction regression.
+- NEW watch item: built-in "Always: Peak memory usage" red (3 cx /
+  12,432 ex; moment 9078911325336701680 @ 496.241) — first run with
+  the merged binary; attribute via web report before the next run.
+
+Hypothesis hits: fault families, anti-vacuity, completed-check band,
+live-reconnect rise, drop-counted flip, merge-discovery
+(smoke-corrected), exit-1 class, guard re-baselining. Misses:
+coverage Always not clean (new third loss channel — the finding IS
+the deliverable); cold-replay restart model too narrow; peak-memory
+newly red; stale-dict-id silent; durability cadence −44%.

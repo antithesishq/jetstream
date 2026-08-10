@@ -516,6 +516,89 @@ shipped assertion list; smoke run first per the Build note)
   draw gate to 1-in-16 or shrink the window and re-gate — a run
   configuration miss, not a property failure.
 
+**Smoke run (2026-08-10, 0f3242d77e9694fef820331c848f38de-60-0, 15
+min): HEALTHY-WITH-NOTES.** Zero session errors, all 21 new messages
+cataloged, all 8 fault families fired, ≥14 completed checks, merge
+discovery 45× (the rarity hypothesis was wrong in the good
+direction). Adjustments recorded in reachability-analysis.md.
+
+**GATE VERDICT (2026-08-10, run 960a2a53de9d6359efbeb8e8551bbd2a-60-0):
+PASS-WITH-FINDINGS — stage 4 closed.** Every binary criterion met:
+- Both Always properties evaluated: ring-floor guard clean; the
+  coverage Always evaluated 45× with 11 counterexamples that ALL
+  triage to ONE twice-log-verified real SUT finding class (FINDING
+  #4) — accepted under the standing rule (every counterexample
+  triages to a real finding). The designed-loss guards worked as
+  built (gap re-baseline and counter-reset re-baseline both observed
+  firing; no coalesced-DropError or fold-cap misclassification).
+- All six anti-vacuity/setup rows reached: completed-in-quiet-window
+  52, account-delete row 27, sync row 25, sync exact-or-absorbed 14,
+  corpus seeded 188, runtime account created.
+- All 8 fault-family Reachables reached (103–197 each).
+- No session errors; instrumentation healthy; check outcome mix
+  completed 113 / failed 36 / skipped 75 / voided 5 / busy 0 — no
+  quiet-window saturation (~52 completed/hr, inside the band).
+- Unreachables silent except the pre-registered cold-replay
+  tripwire (3 cx = FINDING #5). Exit-code health: only the KNOWN
+  two-variant exit-1 class (23 cx, both signatures log-verified).
+  Baseline holds with one letter-miss: stale-dictionary-id Reachable
+  2→0 (ms-wide window, stage-2 precedent, observability only).
+- Report-only bonuses: live-reconnect 3→220 (disconnect schedules
+  are its first deterministic trigger — carry-forward closed);
+  drop-counted Reachable FLIPPED (262, via non-decodable injects);
+  merge-discovery SUT probe 131; Q12 pass arm fired for the first
+  time (3×).
+- sync_deferred oscillates and re-converges (no PLC-restriction
+  regression); the stage-3 report-only trio stayed silent.
+
+**FINDING #4 (new, P1 candidate — the stage deliverable): delete
+events are durably lost after a live chain break; a stale-dropped or
+fault-failed async resync is never rescheduled.** After a chain
+break, repair rides ONE async resync; if it arrives stale-ordered
+(correctly dropped by the #262 guard) or fails, nothing reschedules
+it — the resync path is outside the failed-repo retry mechanism.
+Delete events inside the broken window never reach the archive, so
+the archive permanently retains content upstream deleted. Proven
+WITHOUT any armed fault: moment 2614509203316460303 @ 320.914
+(chain break 274.64, stale resync dropped 280.10, the missing
+delete's rev matches the dropped resync, row absent across 19 checks
+and two failed-repo retry passes over ~5 min). Fault-assisted
+variant: moment 8795300110435388117 @ 150.313 (armed 503 on the
+inline resync). 36 failed checks, 13 distinct rows, one uniform
+signature. **Maintainer decision needed:** reschedule async resyncs
+after stale-drop/failure (or fold chain-break repair into the
+failed-repo retry runner).
+
+**FINDING #5 (new, P2 candidate): cold replay wedges below the
+readable-log floor when a floor-blind window admits a raw below-floor
+cursor.** The v1 below-floor clamp is a no-op while
+Manifest.LookbackFloor returns (0,0) (manifest not-ready/empty
+window; internal/subscribe/cursor.go:191, internal/manifest/
+manifest.go:648); a raw seq-1 connect admitted in that window reaches
+cold replay, which finds nothing servable below the floor and errors
+after two no-progress passes (internal/subscribe/replay.go:174; WARN
+"rotation seam invariant violated"). Restart precedes in only 1 of 2
+log-verified moments (515216625393383425 @ 84.370;
+-529448888141372770 @ 165.251; also smoke -3493345030667481207).
+Impact: one subscriber connection error. The Q15 tripwire did its
+job. **Maintainer decision needed:** hold or reject below-floor
+connects while the floor is unresolved, or accept the transient
+error as designed.
+
+Watch item: platform built-in "Always: Peak memory usage" newly red
+(3 cx / 12,432 ex; moment 9078911325336701680 @ 496.241) — first run
+with the merged simoracle binary; attribute the process via the web
+report before the next run.
+
+Carry-forwards: FINDINGS #1 (bootstrap-listRepos no-retry, now a
+two-variant class), #2 (Q12 floor re-check, 70/hr + first pass-arm
+hits), #3 (unbounded hello wait), #4, #5 — all to the maintainer;
+peak-memory attribution; optional fetch→connect jitter for the
+stale-dict-id Reachable; deferred from this stage: full
+oracle.Compare as an assertion (trace-only today), frame-swallow
+faults (structural coverage FP), drain-wedge staleness signal,
+fired-delta loss window in rollSubscribeCounters.
+
 ## Stage 5 — Expected-to-fail P0 regression targets
 
 **Build**
