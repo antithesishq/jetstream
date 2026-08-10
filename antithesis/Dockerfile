@@ -10,10 +10,13 @@
 # healthchecks and the multiverse debugger work.
 #
 # Stages:
-#   build    — instrument + compile jetstream and simulator
-#   runtime  — image shared by the jetstream and simulator services
-#   workload — thin client container; emits setup_complete and hosts
-#              /opt/antithesis/test/v1 for later test templates
+#   build     — instrument + compile jetstream, simulator, simoracle,
+#               and the thin workload driver
+#   runtime   — template-free base shared by the service stages
+#   server    — jetstream service: runtime + dictB + in-container commands
+#   simoracle — simulator service: runtime + merged sim+oracle workload
+#   workload  — thin client container; emits setup_complete and hosts
+#               /opt/antithesis/test/v1 driver commands
 
 # ──────────────────────────────────────────────────────────────────────
 FROM golang:1.26.5-bookworm AS build
@@ -46,6 +49,8 @@ RUN --mount=type=cache,target=/go/pkg/mod \
       -o /out/jetstream ./cmd/jetstream && \
     go build -tags antithesis -trimpath -buildvcs=false \
       -o /out/simulator ./cmd/simulator && \
+    go build -tags antithesis -trimpath -buildvcs=false \
+      -o /out/simoracle ./cmd/simoracle && \
     go build -tags antithesis -trimpath -buildvcs=false \
       -o /out/jetstream-workload ./antithesis/workload/cmd/workload
 
@@ -108,7 +113,7 @@ EXPOSE 8080 6060 7777
 # fault domains. jetstream runs as the container's main process; the
 # compose `restart: always` policy restarts the container after a kill
 # (exit 0/137 are ignored by Antithesis, anything else is flagged).
-# The simulator keeps the bare runtime stage and carries no template.
+# The simulator service uses the simoracle stage below.
 FROM runtime AS server
 
 # Dictionary rotation (Q19): the second binary (patched dictionary ID)
@@ -124,6 +129,22 @@ RUN chmod +x /usr/local/bin/jetstream-entry && \
     ln -s helper_workload /opt/antithesis/test/v1/main/anytime_kill_jetstream && \
     ln -s helper_workload /opt/antithesis/test/v1/main/anytime_quiet_durability_check && \
     ln -s helper_workload /opt/antithesis/test/v1/main/anytime_flip_dictionary
+
+# ──────────────────────────────────────────────────────────────────────
+# The simulator-service image (stage 4): runtime plus the merged
+# sim+oracle binary and its in-container test commands. simoracle serve
+# replaces `simulator serve` as the container's main process — one
+# process holding both the world and the ground-truth checkers. The
+# test commands (anytime_ground_truth_check, first_seed_markers) run IN
+# this container and call the serve process over its loopback-only
+# control listener (127.0.0.1:7778), which is never exposed on the
+# docker network. The shared `runtime` stage above stays template-free.
+FROM runtime AS simoracle
+
+COPY --from=build /out/simoracle /usr/local/bin/simoracle
+COPY --from=build /out/simoracle /opt/antithesis/test/v1/main/helper_simoracle
+RUN ln -s helper_simoracle /opt/antithesis/test/v1/main/anytime_ground_truth_check && \
+    ln -s helper_simoracle /opt/antithesis/test/v1/main/first_seed_markers
 
 # ──────────────────────────────────────────────────────────────────────
 FROM debian:stable-slim AS workload

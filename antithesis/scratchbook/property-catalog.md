@@ -1,7 +1,7 @@
 ---
 sut_path: /home/exedev/jetstream
-commit: 01157f7 (branch antithesis-dst, stage-3 workload changes uncommitted on top)
-updated: 2026-08-08
+commit: 463d7df (branch antithesis-dst, stage-4 merged-workload changes uncommitted on top)
+updated: 2026-08-10
 external_references:
   - path: https://github.com/bluesky-social/jetstream/issues
     why: User opted in to the issue tracker. Used to source and validate regression-target properties. Every issue-derived property cites primary evidence (mechanism in code, fix commit, attached logs/profiles), not the issue's description. Two issues were checked and rejected as non-defects — #57 (maintainer-confirmed oracle hallucination) and #318 (feature proposal) — and no property is built on either.
@@ -730,13 +730,45 @@ These three restore an absolute reference.
 
 ### firehose-ground-truth-coverage — Retained events match what upstream actually published
 
+> **Implementation status (2026-08-10, stage 4): IMPLEMENTED.** Lives in the
+> merged sim+oracle binary (`cmd/simoracle`, serve mode in the simulator
+> container). Expected side: a continuous in-process drain of
+> `ExpectedEventLogFromFirehose` restricted to kinds
+> `delete`/`account`/`identity`/`sync`, with the mandatory ring guard (an
+> `Always` that fails loud if the ring floor overtakes the drain watermark,
+> plus a backlog `SometimesGreaterThan` pressure gauge). Lower bound C0 =
+> `jetstream_livestream_upstream_cursor` at first `phase == 3`, re-baselined
+> forward on any `sequence_gaps_total` increment (an upstream gap is
+> environment loss, not SUT loss). **Upper bound via settling**: a cursor
+> sample taken at time T becomes assertable only after `listSegments` later
+> shows a segment absent from the listing at T — a seal strictly after the
+> sample proves every row durable at T is in sealed segments; samples are
+> discarded on restart (process-start-time change), phase exit, or cursor
+> regression. Checks run from `anytime_ground_truth_check` (1-in-8 draw,
+> `ANTITHESIS_STOP_FAULTS` quiet window, client → loopback control endpoint);
+> an attempt is VOIDED (logged + `Reachable`-marked, retried in-budget, never
+> asserted) on restart/phase-exit/cursor-regression/archive-read failure.
+> The `Always` is `CompareEventLogCoverage` with `Seq` zeroed both sides for
+> `delete`/`account`/`identity`; **sync rows get absorption semantics**
+> (exact, or a same-DID sync row at a strictly greater rev; otherwise
+> deferred to the trace, never asserted) because a fault-failed inline
+> resync legitimately defers or stale-drops the row while the durable
+> cursor passes it — found empirically, mechanism in the evidence file.
+> Anti-vacuity `Sometimes` on an account-delete row and a sync row in the
+> window, fed by a steady-state marker pump (silent-mutation syncs on
+> dedicated hidden accounts only — honest no-op syncs are
+> verifier-replay-dropped and would false-positive).
+> Full `Compare`/`Reconstruct` deliberately NOT gated: trace-only behind
+> `SIMORACLE_FULL_COMPARE=1`. Ordering/duplication stay uncheckable
+> (seq-space finding unchanged).
+
 | | |
 |---|---|
 | **Priority** | P0 |
 | **Type** | Safety |
 | **Property** | Every permanently-retained event the simulator's firehose actually published, at a relay cursor jetstream reports as durably persisted and above the merge cutover, is present in jetstream's served archive with a byte-identical payload — measured against simulator firehose history, not against a second jetstream reader. |
-| **Invariant** | `Always` via `oracle.CompareEventLogCoverage(want, got)` with `Seq` zeroed on both sides, which is what that function's own doc mandates. `want` = accumulated `ExpectedEventLogFromFirehose` called **in-process** (Q6: sim and workload share one process, so this is a Go call, not an endpoint), restricted to firehose seqs in `(C0, C]` and to kinds `delete`/`account`/`identity`/`sync`. `C` = `jetstream_livestream_upstream_cursor`, set in `onDurableBatch`'s **post-commit** callback, so the window covers only events that are durable-or-lost rather than in-flight. `C0` = the same gauge at first observation of `jetstream_orchestrator_phase == 3`, because the merge filter legitimately drops bootstrap-era rows — and evaluation found `isBackfillRevFilteredKind` covers commit kinds **plus `KindSync`** while `KindDelete.IsCommit()` is true, which is why the lower bound is needed and is mentioned nowhere else in this catalog. `got` = `NormalizeEventLog` over the workload's own full archive read, `Seq` zeroed. Mandatory anti-vacuity `Sometimes(the window contained at least one account-delete row and at least one sync row)`. **Explicitly not** `CompareEventLogs`/`Multiset` (they compare `Seq`, and the two sides are in different seq spaces) and **not** `CompareEventLogsCompacted*` (their filter keys on jetstream-space `row.Seq`, which firehose-derived rows do not carry — this retires the topology's "free win" claim for the over-drop gap). |
-| **Antithesis Angle** | The value is the *absoluteness*, not a specific fault, but three seams matter: a partition on the workload↔jetstream link during the archive read pushes the observed side through the loss path `backfill-loss-is-never-silent` covers, so the two cross-check; aggressive compaction concurrent with the read tests whether a retained-forever kind can be collateral damage of a rewrite; and crash-kill is where the durability bound `C` earns its keep — `relay/cursor` rolls back with `seq/next` in one pebble batch, so the gauge must regress too, and a **non**-regressing gauge across a restart is itself a finding. |
+| **Invariant** | **(As shipped, stage 4 — the durable-cursor upper bound did not survive implementation; the earlier wording is retained in the evidence file's history.)** `Always` via `oracle.CompareEventLogCoverage(want, got)` with `Seq` zeroed on both sides for kinds `delete`/`account`/`identity`; **sync rows get absorption semantics** (exact, or a same-DID sync row at a strictly greater rev, else deferred to the trace — never asserted), because a fault-failed inline resync defers the repair asynchronously while the ordered stream and cursor advance: "durable-or-lost, never in-flight" is false for sync rows. `want` = accumulated `ExpectedEventLogFromFirehose` called **in-process** (Q6), restricted to firehose seqs in `(C0, settledU]`. **Upper bound `settledU` is a settling watermark, not the raw durable cursor `C`**: a `C` sample taken at time T becomes assertable only after `listSegments` later shows a segment absent from the listing at T (a seal strictly after the sample puts every row durable at T into sealed segments — the raw gauge alone cannot exclude rows still in the invisible active segment); samples are discarded on restart, phase exit, or cursor regression. `C0` = the **simulator tip** at first observation of `jetstream_orchestrator_phase == 3` (the merge filter legitimately drops bootstrap-era rows — `isBackfillRevFilteredKind` covers commit kinds **plus `KindSync`**, `KindDelete.IsCommit()` is true — and the tip also excludes every bootstrap-era gap or shed), **re-baselined forward to the tip on any increment of `sequence_gaps_total` or `verify_queue_dropped_events_total`** (relay-floor gaps and atmos verify-queue shedding are designed loss the check must not blame on the SUT; both counters are also compared pre/post inside each check, voiding on delta). `got` = `NormalizeEventLog` over the workload's own sealed-archive fold, `Seq` zeroed. Mandatory anti-vacuity `Sometimes` on an account-delete row and a sync row in the window, plus `Sometimes` that a check found every sync row exact-or-absorbed. **Explicitly not** `CompareEventLogs`/`Multiset` (seq spaces differ) and **not** `CompareEventLogsCompacted*` (jetstream-space watermark — retires the topology's "free win" claim for the over-drop gap). |
+| **Antithesis Angle** | The value is the *absoluteness*, not a specific fault. Two seams matter as shipped: aggressive compaction concurrent with the read tests whether a retained-forever kind can be collateral damage of a rewrite; and crash-kill is where the settling watermark earns its keep — settled rows live in sealed segment files, so a rollback can regress `relay/cursor` and `seq/next` without touching them, while every unsettled sample is discarded on the restart. (The pre-Q6 "partition pushes the observed side through `backfill-loss-is-never-silent`, so the two cross-check" angle is retired: that cross-check needed two independently faultable readers, and after the merge the privileged container's archive read shares the upstream fault domain — Q6 consequence 2. The check runs in `ANTITHESIS_STOP_FAULTS` quiet windows instead, with the void discipline absorbing DIY kills the window cannot suppress.) |
 | **Why It Matters** | The archive's core product claim, asserted by nothing before this. A missing `account`-delete row means a consumer never learns an account was deleted and serves its records forever — deletion compliance, not staleness. |
 
 **Open Questions:**
@@ -744,7 +776,7 @@ These three restore an absolute reference.
 - Ordering and duplication are not checkable from a container. `(partial: the only bridge is an unexported method on an unexported type whose eight call sites are all _test.go, fed by an in-process hook; segment/event.go:70-74 states UpstreamRelayCursor "is not on any subscriber wire and the current segment block format does not persist it". Coverage/loss survives; order and duplication do not.)`
 - `create`/`update`/`create_resync` rows are excluded because compaction legitimately erases superseded materializations and the compacted comparators cannot be driven from firehose-derived rows. `(partial: root-caused to filterCompactedExpectedRows' seq-space assumption)`
 - `C0` approximates the merge cutover cursor by sampling at first `phase == 3`; no metric exposes it directly. The approximation errs toward shrinking the window, which is safe but unquantified.
-- If the workload falls behind the simulator's firehose ring, expected rows disappear and the check **silently narrows rather than failing**. Needs its own ring-coverage guard, or a very large ring.
+- ~~If the workload falls behind the simulator's firehose ring, expected rows disappear and the check **silently narrows rather than failing**. Needs its own ring-coverage guard, or a very large ring.~~ **SATISFIED (stage 4):** both. The drain owns a loud ring guard (`Always("the ground-truth firehose drain never falls behind the simulator ring floor")`, plus a backlog-pressure `SometimesGreaterThan` and trace stats), further checks are refused after a violation, and the compose ring is 200,000 deep.
 
 ### archive-root-matches-authoritative-commit — The archive reconstructs the authoritative repo root
 

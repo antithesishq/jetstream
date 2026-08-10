@@ -441,3 +441,92 @@ errors, full parallelism). Highlights:
    wrong-id dictionary fetch.
 4. Sim capability: runtime account creation (merge discovery) stays
    with the merged sim+oracle workload.
+
+## Stage 4 gate hypotheses (written before launch)
+
+Changes under test: the stage-4 commit (cmd/simoracle merged
+sim+oracle privileged workload replacing `simulator serve`; world
+runtime-visible accounts; forced listRepos pagination at page limit
+64; FaultPlan arming for 8 fault families; adversarial/marker corpus;
+settling-based coverage check with designed-loss re-baselining;
+oracle-trace.jsonl). Binary criteria in roadmap.md Stage 4
+(reconciled pre-launch). A 15-min smoke run precedes the gate (new
+container binary + template — checking session health, template
+wiring, and assertion cataloging, not criteria).
+
+Expected REACHED (new): completed-in-quiet-window check (~40-80
+completed checks/hour: 1-in-8 draw on ~750-1500 composer invocations,
+most attempts void on the ~4-8s kill cadence); both anti-vacuity
+Sometimes and the sync-convergence Sometimes (cumulative window —
+they latch on first settle and every later completed check re-carries
+them); corpus seeded (first_, 5 retries); runtime account created
+(final-listrepos-page trigger or 60s fallback); all 8 fault-family
+Reachables (getRepo families pre-listener burst consumed by
+bootstrap + marker-pump re-arming; listRepos on the 4-page bootstrap
+listing; PLC on marker-account first-resolution windows; subscribe
+replay/inject/disconnect on kill-driven reconnects, AfterFrames ≤ 256
+≈ ≤5s of traffic); voided-by-restart Reachable (routine noise).
+
+Expected evaluated clean (Always): settled coverage (tens of
+evaluations); ring-floor guard (2×/s, backlog capacity ~160× traffic
+rate — a violation would be a harness bug, not SUT).
+
+Expected rare-or-zero (report-only): SUT merge-discovery probe (needs
+a kill-free window from account creation to bootstrap completion —
+single-digit % per timeline; the trigger does not re-arm because a
+second account would be absorbed identically); drain-backlog
+SometimesGreaterThan(1024) (needs >20s differential drain stall);
+drop-counted Reachable may flip via non-decodable injects (bonus).
+
+Pre-registered triage rules:
+- Coverage cx with verify_drops unchanged pre/post but a jetstream
+  "verify queue overflow dropped event" log within ±60s of the check
+  = the coalesced-DropError residual race (consumer paused between
+  cursor commit and drain; needs a same-pause completed check plus a
+  compactor seal) — environmental, self-heals next sampler tick.
+- Late-run voids "archive read failed: context deadline exceeded" =
+  the 25s fold cap vs segment growth (~3/min from the 20s
+  force-rotate); completed-check rate tapers in the final third;
+  Reachables latch early. Expected, not degradation.
+- coverage_loss_rebaseline / coverage_counter_reset_rebaseline trace
+  records followed by "skipped: no settled window yet" outcomes =
+  designed-loss or restart re-baseline recovery. Expected.
+- Round-trip outcome "unreached" = loopback never answered (serve
+  busy/throttled). Expected noise, not a failure.
+- sync_deferred > 0 oscillating across checks = marker-DID fault
+  pressure (absorbed by later clean syncs). Monotonic growth with no
+  absorption across many checks = follow-up signal (first suspect: a
+  cache-poisoned marker DID would indicate the PLC mode restriction
+  regressed).
+- listRepos cursor_loop fault can error one bootstrap-listing or
+  merge-discovery attempt; count-1 arming self-heals on retry.
+- Reconnect churn ("sync: resync failed" logs, reconnects metric at
+  pump cadence) = armed marker faults + disconnect schedules.
+  Expected; live-reconnect probe count should RISE.
+- Quiet-window occupancy: sim container requests ~11-24 min/hour
+  (11-24 executed checks × 60s) on top of jetstream's durability
+  windows. MEASURE at triage: STOP_FAULTS requests × window vs wall
+  time, refused-window rate, completed-check count. Saturation
+  (completed ≈ 0) = config miss → 1-in-16 draw or smaller window,
+  re-gate.
+- KNOWN exit-1 bootstrap-listRepos signature: count may shift (armed
+  listRepos faults add bootstrap listing errors — but atmos retries
+  in-request and count-1 arming heals; only the KNOWN signature is
+  known; any new nonzero signature is new).
+- Settling is driven ENTIRELY by the 20s compaction force-rotate seal
+  cadence (size rotation ≈ never at this scale). All checks skipping
+  on "no settled window" with zero seals observed = config
+  regression, void the run's coverage criterion and investigate.
+
+Expected noise inventory: high voided/skipped check counts; busy
+outcomes on overlapping commands; oracle-trace.jsonl in the output
+dir (ring stats every 30s); new init_coverage rows for
+/usr/local/bin/simoracle + the two template symlinks; "Software was
+instrumented" stays single-module by design; sim container healthcheck
+traffic on listRepos (loopback — excluded from the discovery
+fallback anchor).
+
+Baseline: all stage-3 probes stay reached; jetstream + workload
+container command cadences unchanged (per-container budgets — the
+simulator template is new budget, not a split); kill/flip/quiet dice
+unchanged; 15 prior Unreachables plus missing_block stay silent.

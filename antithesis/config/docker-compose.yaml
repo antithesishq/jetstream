@@ -1,7 +1,12 @@
 # Antithesis harness for jetstream. Three containers, one replica each
 # (see antithesis/scratchbook/deployment-topology.md):
 #
-#   jetstream-simulator — upstream fake atproto network (PLC + PDS + relay)
+#   jetstream-simulator — the merged sim+oracle privileged workload
+#                         (simoracle: PLC + PDS + relay + ground-truth
+#                         checkers in ONE process; stage 4). Hosts the
+#                         anytime_ground_truth_check / first_seed_markers
+#                         commands. Must never be killed: it holds the
+#                         world, which is the campaign's ground truth.
 #   jetstream-server    — the SUT
 #   jetstream-workload  — thin client; emits setup_complete, hosts test templates
 #
@@ -32,9 +37,16 @@ services:
     build:
       context: ../..
       dockerfile: antithesis/Dockerfile
-      target: runtime
-    image: jetstream-antithesis:latest
-    command: ["simulator", "serve"]
+      target: simoracle
+    image: jetstream-simoracle:latest
+    # simoracle serve = simulator serve (same world, same seed-derived
+    # content) + the merged oracle workload: firehose drain, settling
+    # sampler, fault arming, marker pump, and the loopback control
+    # listener on 127.0.0.1:7778 the test commands call. NO restart
+    # policy, ever: this process holds the world (ground truth); if it
+    # dies the timeline's expectations die with it, and a silent restart
+    # would turn that into false positives.
+    command: ["simoracle", "serve"]
     environment:
       NO_COLOR: "1"
       JETSTREAM_SIM_DATA_DIR: /data/simulator
@@ -49,6 +61,12 @@ services:
       JETSTREAM_SIM_INITIAL_RECORDS: "1025"
       JETSTREAM_SIM_COMMITS_PER_SEC: "50"
       JETSTREAM_SIM_FIREHOSE_HISTORY: "200000"
+      # < 200 accounts forces bootstrap listRepos pagination, which is
+      # what writes the bootstrap-last cursor key and arms merge
+      # discovery (the runtime-account probe depends on it).
+      SIMORACLE_LISTREPOS_PAGE_LIMIT: "64"
+      SIMORACLE_JETSTREAM_URL: http://jetstream-server:8080
+      SIMORACLE_JETSTREAM_DEBUG_URL: http://jetstream-server:6060
     healthcheck:
       # The listener binds only after the world is seeded, so healthy
       # means bootstrap finished.

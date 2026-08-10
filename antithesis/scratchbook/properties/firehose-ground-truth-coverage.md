@@ -349,3 +349,120 @@ jetstream readers disagree".
   share an archive fold, which makes running both the default rather than a
   budget choice — and after Q18 they are the only two absolute checks in the
   campaign.
+
+#### Stage 4 implementation (2026-08-10): the settling design as shipped
+
+- Implemented in `cmd/simoracle` (merged sim+oracle binary; serve mode replaces
+  `simulator serve` in the simulator container). What shipped, and why each
+  piece has the shape it has:
+- **Settling (the upper bound).** The durability gauge `C` alone cannot bound
+  the check: rows at seq ≤ C can still sit in the *active* segment, which the
+  sealed-archive fold cannot see. The shipped rule: a sampler goroutine takes
+  `(C, listSegments-name-snapshot, process_start_time)` tuples every 5s while
+  `phase == 3`, reading `C` strictly BEFORE the listing (a seal landing between
+  the two reads then counts as pre-existing and cannot promote prematurely). A
+  sample promotes to `settledU = max(settledU, C_sample)` when a later listing
+  shows a name absent from the sample's snapshot — the first new seal after T
+  is necessarily the segment that was active at T, so every row durable at T is
+  then in sealed segments. Samples are discarded on a process-start-time
+  change, a phase exit, or a cursor regression (crash rollback). Once promoted,
+  settled rows are crash-proof: they live in sealed segment files.
+- **Kind restriction as shipped.** The drain keeps only
+  `delete`/`account`/`identity`/`sync` rows (checked against
+  `filterCompactedExpectedRows`, which never drops those kinds). `create`/
+  `update`/`create_resync` are excluded exactly as this file requires — which
+  also makes the expected side immune to `expectedSyncReplacementRows`' read of
+  *current* world state (those replacement rows are create_resync).
+- **Sync rows needed a generator audit, and the honest no-op sync failed it.**
+  `GenerateSyncForTest` emits a #sync whose rev equals jetstream's chain rev;
+  the atmos verifier's rev-replay check silently drops it while the cursor
+  advances — a guaranteed false positive if it entered the expected side. The
+  marker pump therefore uses `GenerateSilentMutationThenSyncForTest` only
+  (dedicated hidden accounts, durable-cursor gated): its rev sits above chain
+  state, forcing an INLINE resync (`ResyncSyncEvent`) on the fault-free path,
+  where the KindSync row archives in ordered position, crash-safely.
+- **Sync rows are the one kind where the durability bound's premise is FALSE
+  — found empirically, fixed with absorption semantics.** Local verification
+  (a DIY kill plus armed getRepo faults on the marker DIDs) produced a
+  missing settled sync row with the durable cursor past it. Mechanism, read
+  off jetstream's own logs: the sync's inline resync getRepo failed
+  (`sync: resync failed … xrpc 429/503/502 / unexpected EOF`), atmos
+  reconnected and deferred the repair to its background worker, the ordered
+  stream advanced past the sync's seq, and the repair was then
+  `dropped stale-ordered async resync` because the NEXT marker's resync had
+  already advanced the chain (`resync_rev=…qyo22 chain_rev=…rve22`). That
+  drop is jetstream working as designed (archiving the stale tombstone would
+  let compaction erase newer records) — but it means a durable cursor past a
+  #sync does NOT imply the row is durable-or-lost; it can be legitimately
+  in-flight (async repair) or legitimately superseded. **As shipped:** sync
+  rows leave the strict `Always` and get per-row absorption semantics
+  (`coverSyncRows`): covered if byte-exact in the fold, absorbed if the fold
+  has a same-DID sync row at a STRICTLY greater rev (rev-ordered tombstone
+  supersession), otherwise DEFERRED — counted in the check details and the
+  trace, never asserted. The honest cost: a wrongly-dropped sync row on a
+  DID that never receives a newer sync is a trace-level finding, not a
+  property failure. delete/account/identity rows keep strict coverage — none
+  has an async ingest path (verified: account/identity seq-ratchets and
+  commit chain promotion are all coupled to the same durable batch as the
+  rows, and steady-state failed-repo retries never touch the live verifier's
+  chain state).
+- **Designed-loss re-baseline (not in the original design; amended after
+  adversarial review).** Two jetstream mechanisms discard upstream events by
+  design, and both would read as SUT loss without a guard:
+  (1) upstream seq gaps — a reconnect below the relay's retained floor skips
+  events jetstream never received (`jetstream_livestream_sequence_gaps_total`;
+  needs >66 min of downtime at the 200k ring, effectively unreachable in a
+  60-min run but guarded outright); (2) **atmos verify-queue shedding** —
+  jetstream leaves `streaming.Options.Parallelism` at the atmos defaults
+  (32 workers, per-DID queue cap 64, drop-oldest), a shed event surfaces as a
+  `*streaming.DropError` that the consumer merely counts
+  (`jetstream_livestream_verify_queue_dropped_events_total`, whose help text
+  says "PERMANENT archival loss … the watermark cursor advances past it"), and
+  a thread-pause fault on a zipfian-hot DID makes this genuinely reachable.
+  On any increment of either counter while in phase 3 the engine re-baselines
+  C0 to the **simulator tip** and discards pending samples — the tip, not the
+  durable cursor, because a gapped/shed seq can sit above the cursor at
+  detection time; every seq emitted so far is ≤ the tip. Both counters are
+  also compared pre/post inside each check attempt (void on verify-shed
+  delta). For the same reason, C0 itself initializes to the tip at the first
+  phase-3 observation (covers bootstrap-era gaps/sheds; conservative — it
+  shrinks the window by the current ingest backlog), and both re-baseline arms
+  are phase-3-gated so a bootstrap-era increment can never initialize C0 to a
+  pre-cutover cursor.
+- **Void/retry discipline.** A check attempt scrapes
+  `process_start_time_seconds` + `phase` + `C` before and after the archive
+  fold, and VOIDS (no assertion, `Reachable`-marked as expected noise, JSON
+  outcome to the client, up to 2 retries inside the quiet budget) on: restart,
+  phase exit, cursor regression, or any archive-read failure. A DIY kill
+  landing mid-check is the void path working. The check also refuses to run
+  while the ring guard is violated and skips while `drained < settledU`
+  (an incomplete expected side must not produce a false green).
+- **The cross-container quiet-window gap.** `ANTITHESIS_STOP_FAULTS` pauses
+  only *platform* faults. The DIY kill command lives in the *jetstream*
+  container and suppresses itself via a same-container marker file this
+  container cannot write — so a workload-initiated kill CAN land inside this
+  property's quiet window. That is accepted by design: the void discipline
+  (restart detection via process start time) converts it into a voided attempt
+  rather than a false positive. Do not "fix" this with a shared volume — it
+  would couple fault domains.
+- **Ledger race closed at check time.** `GenerateAdversarialOpForTest` commits
+  the lying frame *before* recording the ledger entry (both under mutationMu,
+  but the drain reads pebble without that lock), so a drained row can predate
+  its exclusion entry. The check re-applies the ledger exclusions
+  (whole-event seqs + per-op coordinates) to the accumulated rows at compare
+  time; the ledger only grows, so the race window closes by then.
+- **Assertions, verbatim** (all fire in the simoracle serve process):
+  `Always("every settled firehose event is covered by jetstream's sealed archive")`,
+  `Always("the ground-truth firehose drain never falls behind the simulator ring floor")`,
+  `Sometimes("a coverage check window contained an account-delete row")`,
+  `Sometimes("a coverage check window contained a sync row")`,
+  `SometimesGreaterThan(backlog, 1024, "the ground-truth drain backlog exceeded 1024 firehose events")`
+  (a pressure gauge for the ring-margin regime — expected unfired in healthy
+  runs; read as a coverage measure, not a bug),
+  `Reachable("a ground-truth coverage check completed in a quiet window")`,
+  `Reachable("a ground-truth coverage check was voided by a concurrent restart")`.
+- **Full `Compare`/`Reconstruct` is trace-only** (`SIMORACLE_FULL_COMPARE=1`,
+  default off): runtime accounts, in-flight traffic between the world snapshot
+  and the fold, and adversarial repair semantics make it false-positive-prone,
+  and it holds full payloads in memory. Recorded to `oracle-trace.jsonl` as
+  `full_compare` records for triage only.

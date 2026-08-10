@@ -38,6 +38,16 @@ type World struct {
 	// generators in adversarial.go, for oracle reconciliation. Empty
 	// under default traffic.
 	adversarial AdversarialLedger
+
+	// extraVisible holds persisted account indices appended to the
+	// listRepos roster after bootstrap (AddVisibleAccountForTest).
+	// Stored as an immutable snapshot behind an atomic pointer: writers
+	// append under mutationMu via copy-on-write; readers (AccountCount,
+	// ListReposPage — HTTP-path hot code) load lock-free. The traffic
+	// generator deliberately keeps drawing from the original
+	// cfg.Accounts only, so appending here never perturbs the
+	// deterministic draw stream.
+	extraVisible atomic.Pointer[[]int]
 }
 
 // New opens (creating if needed) the simulator pebble db at

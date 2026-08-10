@@ -76,22 +76,52 @@ pid 1  docker-init                        (compose init: true)
   across process restarts — which is what makes the crash-recovery
   arms (resume from merging / steady phase) reachable.
 
-### jetstream-simulator (image `jetstream-antithesis:latest`)
+### jetstream-simulator (image `jetstream-simoracle:latest`, stage 4)
 
 ```
 pid 1  docker-init
- └─ /usr/local/bin/simulator serve        (PLC + PDS + relay, one mux)
+ └─ /usr/local/bin/simoracle serve       (merged sim+oracle: PLC + PDS +
+                                          relay mux AND the privileged
+                                          workload, one process)
+    [transient] /opt/antithesis/test/v1/main/anytime_ground_truth_check
+    [transient] /opt/antithesis/test/v1/main/first_seed_markers
 ```
 
-- Carries NO test template — the composer runs nothing here, and no
-  process here is ever killed by the workload. Combined with the fault
-  model above: the sim↔jetstream connections can only be degraded
-  (packet drops), never severed.
-- Listener: `:7777` (single mux: `com.atproto.sync.getRepo`,
-  `listRepos`, `subscribeRepos` websocket, PLC resolution). One
-  process, so jetstream can never be partitioned from PLC while the
-  relay stays reachable (known ceiling, deployment-topology.md).
-- Data: `/data/simulator` (pebble; the seeded world).
+- The serve process holds the `*world.World` (ground truth) plus five
+  workload goroutines: firehose expected-side drain, settling sampler,
+  fault-plan armory, marker pump, and the runtime-account discovery
+  trigger. It must NEVER be killed — the accumulated expected event
+  log and the settling watermarks have no restart story, by design.
+  The compose service keeps NO restart policy for the same reason.
+- Two listeners: `:7777` (single public mux: `com.atproto.sync.getRepo`,
+  `listRepos`, `subscribeRepos` websocket, PLC resolution — binds only
+  AFTER world seeding, which the healthcheck and the SUT's depends_on
+  rely on) and `127.0.0.1:7778` (loopback-ONLY control plane the two
+  test commands call: run-ground-truth-check, seed-markers, status,
+  healthz — never exposed on the docker network; it can mutate the
+  world).
+- The two test commands are symlinks to the same simoracle binary
+  (argv[0] dispatch); they run IN this container, request platform
+  quiet windows via `ANTITHESIS_STOP_FAULTS`, call the loopback
+  control plane, log the JSON result, and always exit 0. Assertions
+  for the coverage check fire in the SERVE process (it holds the world
+  and the accumulated expectations).
+- Cross-container quiet-window gap (accepted): the DIY kill's
+  suppression marker lives in the jetstream container's filesystem, so
+  a workload kill CAN land inside this container's quiet window; the
+  coverage check's void discipline (pre/post scrapes of process start
+  time, phase, cursor) converts that into a voided attempt.
+- New outbound connections (stage 4): scrapes of
+  `jetstream-server:6060/metrics` (guards + settling), and archive
+  reads via `jetstream-server:8080` (`listSegments` + whole-file
+  `getSegment`) during quiet-window checks.
+- One process still means jetstream can never be partitioned from PLC
+  while the relay stays reachable (known ceiling,
+  deployment-topology.md).
+- Data: `/data/simulator` (pebble; the seeded world). Trace:
+  `$ANTITHESIS_OUTPUT_DIR/oracle-trace.jsonl` (fault armings + fired
+  deltas, marker/adversarial ledger, C0/settledU/ring stats, check
+  outcomes; absent outside Antithesis).
 
 ### jetstream-workload (image `jetstream-workload:latest`)
 

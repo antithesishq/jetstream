@@ -1,7 +1,7 @@
 ---
 sut_path: /home/exedev/jetstream
-commit: 661b6ef (branch antithesis-dst)
-updated: 2026-08-08
+commit: 463d7df (branch antithesis-dst, stage-4 changes uncommitted on top)
+updated: 2026-08-10
 ---
 
 # Workload notes
@@ -175,10 +175,88 @@ double-flip relayed via the entry script), probes at both `refreshDict`
 arms, a stale-real-id rejection probe in the raw driver, and a
 rotation-crossing cursor bound in the backfill driver.
 
+## Stage 4 (2026-08-10) — the merged sim+oracle privileged workload
+
+`cmd/simoracle` is the new in-module binary: `simoracle serve` replaces
+`simulator serve` as the simulator container's main process (Dockerfile
+stage `simoracle`, compose target/image changed; hostname stays
+`jetstream-simulator`; :7777 still binds only after world seeding, so
+the healthcheck contract holds). One process holds the world pointer,
+the checkers, and a loopback-only control listener (127.0.0.1:7778 —
+never on the docker network) with `POST /run-ground-truth-check`,
+`POST /seed-markers`, `GET /status`, `GET /healthz`.
+
+What runs inside serve mode (errgroup, simulator shutdown discipline):
+
+- **firehose drain** — accumulates `ExpectedEventLogFromFirehose` rows
+  restricted to retained kinds; owns the loud ring guard `Always` and
+  the backlog `SometimesGreaterThan` pressure gauge. At check time,
+  delete/account/identity rows get strict coverage; sync rows get
+  absorption semantics (`coverSyncRows` — exact, absorbed by a
+  same-DID higher-rev sync row, or deferred to the trace), because a
+  fault-failed inline resync legitimately defers or stale-drops a sync
+  row while the durable cursor passes it (empirically verified; see
+  the evidence file's stage-4 log entry).
+- **settling sampler** — C0 at first phase-3, `(C, listing)` samples
+  promoted to `settledU` by a strictly-later seal; discards on
+  restart/phase-exit/regression; gap-driven C0 re-baseline.
+- **fault armory** — application-protocol FaultPlan arming (initial
+  pre-listener burst so bootstrap consumes the getRepo-family faults,
+  then SDK-random top-ups); Reachables fire from fired-counter deltas,
+  never at arming; SwallowNext is never armed (coverage FP).
+- **marker pump** — steady-state account-delete / #sync / status /
+  identity markers. #sync markers ride dedicated HIDDEN accounts with a
+  durable-cursor gate; see the coverage-FP audit at the top of
+  `cmd/simoracle/markers.go` — it documents why honest no-op syncs,
+  reactivate markers, and traffic-account sync lies are all banned.
+- **discovery trigger** — creates ONE roster-visible account
+  (`world.AddVisibleAccountForTest`, new) when the final bootstrap
+  listRepos page is observed (fallback: 60s after first request), which
+  flips the merge-discovery probe. Verified locally: created with
+  `getrepo_served=0` and discovered
+  (`merge_dids_discovered_post_bootstrap_total 1`).
+
+Test commands (same argv[0]-dispatch convention, symlinked in the
+simoracle image's `/opt/antithesis/test/v1/main/`):
+
+- `anytime_ground_truth_check` — 1-in-8 draw, 60s `ANTITHESIS_STOP_FAULTS`
+  quiet window (sizing arithmetic in main.go: 25s server-side attempt cap
+  × up to 3 attempts under a remaining-budget guard; unset ⇒ proceed;
+  refused ⇒ abort), loopback call, retried while the serve process
+  reports `voided`. Guards scraped pre/post each attempt include
+  `sequence_gaps_total` and `verify_queue_dropped_events_total` — both
+  designed-loss counters also drive tip-based C0 re-baselines in the
+  sampler (unit-tested in `cmd/simoracle/coverage_test.go`).
+- `first_seed_markers` — one-shot live adversarial corpus (op lies,
+  hidden-account sync lie, identity/status markers); the serve process
+  is idempotent against client retries. Backfill lies are seeded by
+  serve mode pre-listener (their generator requires pre-bootstrap).
+
+Conventions added: SIMORACLE_* env vars are safe in the simulator
+container (no `cmd/jetstream` env rejection there). Force/local-only
+env vars: `SIMORACLE_FORCE_CHECK=1` (bypass the check's dice gate),
+`SIMORACLE_FULL_COMPARE=1` (trace-only final-state Compare/Reconstruct
+after a completed check; holds full payloads — leave off in runs).
+`ANTITHESIS_OUTPUT_DIR` gates `oracle-trace.jsonl` (O_APPEND; no-op
+when unset). World changes: roster-visible extra accounts
+(`AddVisibleAccountForTest`, lock-free roster snapshot), and the
+sync/silent-create generators now accept extra-account indices (hidden
+accounts could already author targeted commits).
+
+Known baseline wart (pre-existing, not stage 4): `just lint` fails on
+pristine `antithesis-dst` with 11 issues in
+`antithesis/workload/cmd/workload/main.go` (errcheck/noctx/staticcheck);
+stage-4 packages lint clean.
+
 ## Deferred
 
-- Merged sim+oracle privileged workload (ground-truth fidelity properties).
+- ~~Merged sim+oracle privileged workload (ground-truth fidelity properties).~~ (stage 4)
 - ~~Dictionary rotation machinery and `refreshDict` arms.~~ (stage 2)
-- `anytime_` commands (kill, quiet-check, traffic generation).
+- `anytime_` commands (kill, quiet-check, traffic generation) — kill and
+  quiet-durability landed earlier; a general traffic-generation command is
+  subsumed by the marker pump.
 - The paired same-floor v1-vs-v2 cursor comparison.
 - requireHello, options_update, filter (collections/DIDs) coverage.
+- `GenerateVerifierRejectedCommitForTest` corpus coverage and the
+  survivors-clause `Always` (unrepresentable-data property) — next stage;
+  the gate counters and ledger plumbing are in place.

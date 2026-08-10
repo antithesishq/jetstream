@@ -601,7 +601,12 @@ func (w *World) GenerateSilentMutationThenCommitForTest(ctx context.Context, idx
 }
 
 func (w *World) silentCreateForAccount(idx int) error {
-	if idx < 0 || idx >= w.cfg.Accounts {
+	// Extra accounts (indices >= cfg.Accounts, hidden or roster-visible)
+	// are deliberately allowed: their contract says they can emit signed
+	// live traffic, and the targeted generators already accept them
+	// (loadRepoForTargetedCommit). A missing account fails loudly at
+	// loadAccount.
+	if idx < 0 {
 		return fmt.Errorf("simulator: silent account index %d out of range", idx)
 	}
 	canAuthor, err := w.accountCanAuthor(idx)
@@ -657,7 +662,11 @@ func (w *World) emitSyncWithRev(ctx context.Context, idx int, rev, timeStr strin
 	if err := ctx.Err(); err != nil {
 		return nil, 0, "", err
 	}
-	if idx < 0 || idx >= w.cfg.Accounts {
+	// Extra accounts are allowed here for the same reason as
+	// silentCreateForAccount: sync markers on hidden accounts are how a
+	// concurrent (non-bubble) harness keeps #sync coverage off the
+	// traffic-authored accounts. Missing accounts fail loudly below.
+	if idx < 0 {
 		return nil, 0, "", fmt.Errorf("simulator: sync account index %d out of range", idx)
 	}
 	canAuthor, err := w.accountCanAuthor(idx)

@@ -145,8 +145,19 @@ func (w *World) LoadRepo(idx int) (*repo.Repo, *crypto.K256PrivateKey, error) {
 	return rp, a.priv, nil
 }
 
-// AccountCount returns the total accounts in the world.
-func (w *World) AccountCount() int { return w.cfg.Accounts }
+// AccountCount returns the total roster-visible accounts in the world:
+// the bootstrap cfg.Accounts plus any runtime accounts appended via
+// AddVisibleAccountForTest. Hidden accounts are excluded.
+func (w *World) AccountCount() int { return w.cfg.Accounts + len(w.extraVisibleIndices()) }
+
+// extraVisibleIndices returns the current immutable snapshot of
+// runtime-appended roster indices (nil when none exist).
+func (w *World) extraVisibleIndices() []int {
+	if p := w.extraVisible.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
 
 // ListReposEntry is one row of a listRepos response.
 type ListReposEntry struct {
@@ -156,9 +167,13 @@ type ListReposEntry struct {
 	Active bool
 }
 
-// ListReposPage returns up to limit entries starting at index `start`.
-// nextStart is start + len(entries); when nextStart == AccountCount(),
-// the caller has paged through everything.
+// ListReposPage returns up to limit entries starting at roster
+// position `start`. nextStart is start + len(entries); when
+// nextStart == AccountCount(), the caller has paged through
+// everything. Positions below cfg.Accounts map to the bootstrap
+// account indices directly; positions at or above it map through the
+// runtime-appended roster (AddVisibleAccountForTest), which keeps the
+// roster stable even when hidden accounts occupy interleaved indices.
 func (w *World) ListReposPage(start, limit int) (entries []ListReposEntry, nextStart int, err error) {
 	if start < 0 {
 		start = 0
@@ -169,9 +184,14 @@ func (w *World) ListReposPage(start, limit int) (entries []ListReposEntry, nextS
 	if limit <= 0 {
 		limit = 50
 	}
-	end := min(start+limit, w.cfg.Accounts)
-	out := make([]ListReposEntry, 0, end-start)
-	for i := start; i < end; i++ {
+	extra := w.extraVisibleIndices()
+	end := min(start+limit, w.cfg.Accounts+len(extra))
+	out := make([]ListReposEntry, 0, max(end-start, 0))
+	for pos := start; pos < end; pos++ {
+		i := pos
+		if pos >= w.cfg.Accounts {
+			i = extra[pos-w.cfg.Accounts]
+		}
 		a, err := w.LoadAccount(i)
 		if err != nil {
 			return nil, 0, err

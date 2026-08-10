@@ -427,13 +427,94 @@ gate)
 - World account creation at runtime → flips the merge-discovery probe.
 - `first_seed_world` markers + adversarial records.
 
-**Gate run (60 min)**
-- Pass: `firehose-ground-truth-coverage` evaluated at least once in a
-  quiet window with no counterexamples; merge-discovery probe reached;
-  application-protocol fault probes reached; no Antithesis session
-  errors; baseline holds.
+**As-built corrections (2026-08-10, scout + implementation + two
+adversarial reviews + one delta re-review):** the binary is
+`cmd/simoracle` (argv[0]-dispatched; serve mode replaces `simulator
+serve`, container name unchanged); checks run IN the serve process,
+triggered by `anytime_ground_truth_check` via a loopback control
+endpoint (127.0.0.1:7778); `first_seed_world` shipped as
+`first_seed_markers` (the world is seeded at container start,
+pre-listener — the command only injects the adversarial/marker
+corpus). Design discoveries forced three deviations from the catalog
+wording, all recorded in the evidence file: (1) the observed side
+reads only SEALED segments over HTTP, so the upper bound is a
+SETTLING watermark (a C sample is assertable only after a segment
+seals after the sample), not the durable cursor; (2) sync rows are
+exact-or-absorbed-or-deferred, never strictly asserted — atmos
+defers fault-failed inline resyncs to a background worker that can
+legitimately land late or be stale-dropped; (3) designed-loss guards:
+sequence-gap AND verify-queue-shed counters void checks and
+re-baseline C0 to the sim tip (atmos drop-oldest shedding is
+documented permanent archival loss, not a bug), with counter-reset
+detection across restarts. Merge discovery needed a world change
+(listRepos-visible runtime accounts), forced listRepos pagination
+(page limit 64 < 200 accounts — without it the bootstrap cursor key
+is never written and discovery is skipped ALWAYS), and creation timed
+at the final bootstrap listRepos page. Frame-swallow faults are never
+armed (a swallowed frame is a guaranteed coverage false positive).
+Full `oracle.Compare` is trace-only behind `SIMORACLE_FULL_COMPARE=1`
+(injected frames + runtime accounts make it FP-prone) — NOT a gate
+assertion.
+
+**Gate run (60 min) — binary criteria** (reconciled pre-launch to the
+shipped assertion list; smoke run first per the Build note)
+- Evaluated at least once with no counterexamples (Always):
+  - "every settled firehose event is covered by jetstream's sealed
+    archive" (delete/account/identity rows strict; sync rows
+    absorbed/deferred by design; create/update excluded as
+    compaction-erasable)
+  - "the ground-truth firehose drain never falls behind the simulator
+    ring floor" (harness-integrity guard, evaluated 2×/s)
+- Reached at least once (anti-vacuity for the Always — a run of only
+  voided/skipped checks must NOT pass):
+  - "a ground-truth coverage check completed in a quiet window"
+  - "a coverage check window contained an account-delete row"
+  - "a coverage check window contained a sync row"
+  - "a coverage check found every sync row exact-or-absorbed"
+  - "the adversarial corpus was seeded at timeline start"
+  - "a runtime account was created during the SUT bootstrap window"
+- Application-protocol fault probes, reached at least once (this set
+  DEFINES the roadmap's "fault probes reached" criterion):
+  - "the simulator served a truncated getRepo CAR under an armed fault"
+  - "the simulator served a getRepo HTTP failure under an armed fault"
+  - "the simulator served a crafted getRepo error response under an
+    armed fault"
+  - "the simulator served a listRepos pagination fault under an armed
+    fault"
+  - "the simulator served a PLC identity fault under an armed fault"
+    (first-resolution windows only; delta review upgraded to
+    WILL-REACH)
+  - "the simulator replayed firehose frames to a live subscriber"
+  - "the simulator injected a crafted frame into a live subscription"
+  - "the simulator disconnected a live subscriber on schedule"
+- No Antithesis session errors; instrumentation healthy.
+- Report-only (NOT criteria): the SUT merge-discovery probe "merge
+  discovery found a DID created during bootstrap" (reviewer B: needs a
+  kill-free bootstrap tail — single-digit % per timeline; the
+  workload side "runtime account created" IS gated, the SUT-side
+  discovery is opportunistic); the drain-backlog SometimesGreaterThan
+  (needs >20s differential stall — expected unfired); the two
+  command round-trip Reachables; "a ground-truth coverage check was
+  voided by a concurrent restart" (expected-noise marker, will fire
+  often); "a backfill or live record drop was counted" (may flip via
+  injects — bonus); live-reconnect count (should RISE — disconnect
+  schedules are its first deterministic trigger).
+- Unreachables stay silent: all 15 prior plus "a backfill record drop
+  was counted as missing_block" (nothing injected manufactures a
+  missing-block arm).
+- Baseline holds: jetstream/workload container cadences unchanged
+  (per-container composer budgets; the simulator container's new
+  template does not eat their budget); all previously-reached probes
+  stay reached; KNOWN exit-1 bootstrap-listRepos signature stays
+  known.
 - Fail action: seam bugs between world and checkers are expected —
-  bisect with the 15 min smoke-run loop, keep the gate at 60.
+  bisect with the 15 min smoke-run loop, keep the gate at 60. A
+  coverage counterexample needs log-level triage against the
+  pre-registered rules (coalesced-DropError residual race; late-run
+  fold-cap voids) BEFORE any workload change. Quiet-window
+  saturation (completed checks ≈ 0, refusals dominate) = raise the
+  draw gate to 1-in-16 or shrink the window and re-gate — a run
+  configuration miss, not a property failure.
 
 ## Stage 5 — Expected-to-fail P0 regression targets
 
