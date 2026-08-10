@@ -530,3 +530,30 @@ Baseline: all stage-3 probes stay reached; jetstream + workload
 container command cadences unchanged (per-container budgets — the
 simulator template is new budget, not a split); kill/flip/quiet dice
 unchanged; 15 prior Unreachables plus missing_block stay silent.
+
+### Smoke-run adjustments (0f3242d77e9694fef820331c848f38de-60-0, 15 min, pre-gate)
+
+Smoke verdict HEALTHY-WITH-NOTES: zero session errors, all 21 new
+messages cataloged, all 8 fault families fired, >=14 completed checks
+(~56/hr — inside the 40-80 band, no saturation), merge discovery
+fired 45x (hypothesis miss in the good direction — the probe is NOT
+rare; the kill-free-window model was too pessimistic). Adjustments
+binding on the gate triage:
+- "voided by a concurrent restart" Reachable: observed 0 — do NOT
+  expect it reached; quiet windows + kill-free composer rollouts
+  suppress concurrent restarts. Stays report-only.
+- NEW pre-registration: a counterexample on the Unreachable "cold
+  replay made no progress inside a resident window" with the smoke
+  signature (jetstream restart precedes it; a subscriber replay
+  enters cold replay at a raw seq far below the readable-log floor;
+  WARN "rotation seam invariant violated") = plausible REAL SUT
+  finding, triage deeply (reference moment: smoke input_hash
+  -3493345030667481207, vtime 263.622). Not a gate void; not
+  harness noise.
+- Exit-1 signatures now KNOWN as a two-variant class (same no-retry
+  mechanism): (a) bootstrap listRepos i/o timeout (FINDING #1), and
+  (b) armed listRepos cursor_loop fault erroring merge discovery
+  ("discovery listRepos cursor loop at ..." then exit 1) — the
+  armed-fault variant of the same fatal-listing-error behavior.
+  Any OTHER nonzero signature is new.
+- Q12 hello RED continues at stage-3 rate (14/15 min) — known.
